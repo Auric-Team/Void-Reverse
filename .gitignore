@@ -1,0 +1,4 @@
+/target
+*.voidproj
+*.log
+*.pdb
