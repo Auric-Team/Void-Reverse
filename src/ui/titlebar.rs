@@ -1,8 +1,10 @@
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use gpui::{
-    Context, Image, ImageFormat, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    PathBuilder, Styled, Window, WindowControlArea, canvas, div, img, point, prelude::*, px,
+    Context, FontWeight, Image, ImageFormat, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, PathBuilder, Styled, Window, WindowControlArea, canvas, div, img, point,
+    prelude::*, px,
 };
 
 fn app_icon_image() -> Arc<Image> {
@@ -19,11 +21,19 @@ fn app_icon_image() -> Arc<Image> {
 use crate::ui::state::{ActiveMenu, ActiveModal, BottomTab, SearchMode, SidebarTab, ViewMode};
 use crate::ui::theme::{self, ThemeId, c, ca};
 use crate::ui::workspace::VoidWorkspace;
-use void_reverse::updater::UpdateStatus;
+use void_reverse::updater::{UpdateStage, UpdateStatus};
 
 pub const TITLEBAR_HEIGHT: f32 = 30.0;
 const CONTROL_BTN_WIDTH: f32 = 44.0;
 const CLOSE_HOVER_BG: u32 = 0xC42B1C;
+const UPDATE_BLUE_BG: u32 = 0x3A76F0;
+const UPDATE_BLUE_HOVER: u32 = 0x4C86F7;
+const UPDATE_BLUE_BORDER: u32 = 0x76A7FF;
+const UPDATE_DARK_PILL_BG: u32 = 0x20232B;
+const UPDATE_DARK_PILL_HOVER: u32 = 0x292D37;
+const UPDATE_DARK_PILL_BORDER: u32 = 0x353A46;
+const UPDATE_ARMED_BG: u32 = 0x1D396B;
+const UPDATE_ARMED_HOVER: u32 = 0x254885;
 
 /// Custom dark native-hit-tested Windows titlebar with integrated IDE menu bar.
 ///
@@ -57,32 +67,7 @@ pub fn render_titlebar(
         "Binary Analysis Workstation".to_string()
     };
 
-    let update_pill: Option<(String, u32, u32)> = match &ws.state.update_status {
-        UpdateStatus::Available(info) => {
-            Some((format!("v{} available", info.version), t.accent, t.accent_dim))
-        }
-        UpdateStatus::Downloading { progress, .. } => Some((
-            format!("Updating {:.0}%", progress.percent.clamp(0.0, 100.0)),
-            t.accent,
-            t.accent_dim,
-        )),
-        UpdateStatus::ReadyToApply { info, .. } => {
-            if ws.state.update_apply_on_exit_armed {
-                Some((
-                    format!("v{} on exit", info.version),
-                    t.status_ok,
-                    t.bg_elevated,
-                ))
-            } else {
-                Some((
-                    "Restart to Update".to_string(),
-                    t.status_ok,
-                    t.bg_elevated,
-                ))
-            }
-        }
-        _ => None,
-    };
+    let update_pill = render_titlebar_update_control(ws, cx);
 
     div()
         .id("void-titlebar")
@@ -195,34 +180,18 @@ pub fn render_titlebar(
                         ),
                 ),
         )
-        // Subtle update status pill (only visible when an update is active)
-        .children(update_pill.map(|(label, fg, bg_col)| {
+        // Top-right update pill (Check Updates / Downloading spinner / solid blue UPDATE ->)
+        .child(
             div()
-                .id("tb-update-pill")
-                .h(px(20.0))
-                .px(px(7.0))
-                .mr(px(6.0))
+                .h_full()
                 .flex_shrink_0()
-                .rounded(px(2.0))
-                .bg(c(bg_col))
-                .border_1()
-                .border_color(c(fg))
                 .flex()
                 .items_center()
-                .font_family(theme::FONT_MONO)
-                .text_size(px(10.0))
-                .text_color(c(fg))
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .hover(|s| s.bg(c(t.bg_hover)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _ev, window, cx| {
-                        this.open_modal(ActiveModal::Update, window, cx);
-                    }),
-                )
-                .child(label)
-        }))
+                .gap(px(8.0))
+                .pr(px(6.0))
+                .child(update_pill)
+                .child(div().w(px(1.0)).h(px(14.0)).bg(ca(t.border, 0x80))),
+        )
         // Right Windows native caption buttons
         .child(
             div()
@@ -928,6 +897,369 @@ fn render_max_restore_glyph(is_maximized: bool) -> gpui::AnyElement {
             .border_color(c(t.text_secondary))
             .into_any_element()
     }
+}
+
+fn render_titlebar_update_control(
+    ws: &VoidWorkspace,
+    cx: &mut Context<VoidWorkspace>,
+) -> gpui::AnyElement {
+    let t = theme::p();
+    match &ws.state.update_status {
+        UpdateStatus::Available(_) => div()
+            .id("tb-update-pill")
+            .h(px(21.0))
+            .px(px(11.0))
+            .flex_shrink_0()
+            .rounded(px(999.0))
+            .bg(c(UPDATE_BLUE_BG))
+            .border_1()
+            .border_color(ca(UPDATE_BLUE_BORDER, 0x66))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .font_family(theme::FONT_UI)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(10.5))
+            .text_color(c(0xFFFFFF))
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .hover(|s| s.bg(c(UPDATE_BLUE_HOVER)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, window, cx| {
+                    this.open_modal(ActiveModal::Update, window, cx);
+                }),
+            )
+            .child("Update Available")
+            .child(render_arrow_right_glyph(0xFFFFFF))
+            .into_any_element(),
+
+        UpdateStatus::ReadyToApply { .. } if !ws.state.update_apply_on_exit_armed => div()
+            .id("tb-update-pill")
+            .h(px(21.0))
+            .px(px(11.0))
+            .flex_shrink_0()
+            .rounded(px(999.0))
+            .bg(c(UPDATE_BLUE_BG))
+            .border_1()
+            .border_color(ca(UPDATE_BLUE_BORDER, 0x66))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .font_family(theme::FONT_UI)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(10.5))
+            .text_color(c(0xFFFFFF))
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .hover(|s| s.bg(c(UPDATE_BLUE_HOVER)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, window, cx| {
+                    this.open_modal(ActiveModal::Update, window, cx);
+                }),
+            )
+            .child("Restart to Update")
+            .child(render_arrow_right_glyph(0xFFFFFF))
+            .into_any_element(),
+
+        UpdateStatus::ReadyToApply { .. } => div()
+            .id("tb-update-pill")
+            .h(px(21.0))
+            .px(px(10.0))
+            .flex_shrink_0()
+            .rounded(px(999.0))
+            .bg(c(UPDATE_ARMED_BG))
+            .border_1()
+            .border_color(ca(UPDATE_BLUE_BG, 0xCC))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .font_family(theme::FONT_UI)
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(px(10.5))
+            .text_color(c(0xDCEBFF))
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .hover(|s| s.bg(c(UPDATE_ARMED_HOVER)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, window, cx| {
+                    this.open_modal(ActiveModal::Update, window, cx);
+                }),
+            )
+            .child("Update on Exit")
+            .into_any_element(),
+
+        UpdateStatus::Downloading { progress, .. } => {
+            let pct = progress.percent.clamp(0.0, 100.0);
+            let label = match progress.stage {
+                UpdateStage::Checking => "Checking Updates".to_string(),
+                UpdateStage::Downloading if pct >= 1.0 && pct < 99.5 => {
+                    format!("Downloading Update {pct:.0}%")
+                }
+                UpdateStage::Downloading => "Downloading Update".to_string(),
+                UpdateStage::Verifying => "Verifying Update".to_string(),
+                UpdateStage::Extracting => "Extracting Update".to_string(),
+                UpdateStage::ReadyToRestart => "Finalizing Update".to_string(),
+            };
+            div()
+                .id("tb-update-pill")
+                .h(px(21.0))
+                .px(px(10.0))
+                .flex_shrink_0()
+                .rounded(px(999.0))
+                .bg(c(UPDATE_DARK_PILL_BG))
+                .border_1()
+                .border_color(c(UPDATE_DARK_PILL_BORDER))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .font_family(theme::FONT_UI)
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(10.5))
+                .text_color(c(0xE4E7EE))
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .hover(|s| s.bg(c(UPDATE_DARK_PILL_HOVER)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, window, cx| {
+                        this.open_modal(ActiveModal::Update, window, cx);
+                    }),
+                )
+                .child(label)
+                .child(render_spinner_glyph(0xA6AEBC))
+                .into_any_element()
+        }
+
+        UpdateStatus::Checking => div()
+            .id("tb-update-pill")
+            .h(px(21.0))
+            .px(px(10.0))
+            .flex_shrink_0()
+            .rounded(px(999.0))
+            .bg(c(UPDATE_DARK_PILL_BG))
+            .border_1()
+            .border_color(c(UPDATE_DARK_PILL_BORDER))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .font_family(theme::FONT_UI)
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(px(10.5))
+            .text_color(c(0xD5DAE4))
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .hover(|s| s.bg(c(UPDATE_DARK_PILL_HOVER)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, window, cx| {
+                    this.open_modal(ActiveModal::Update, window, cx);
+                }),
+            )
+            .child("Checking Updates")
+            .child(render_spinner_glyph(0x9AA2B1))
+            .into_any_element(),
+
+        UpdateStatus::Error { .. } => div()
+            .id("tb-update-pill")
+            .h(px(21.0))
+            .px(px(10.0))
+            .flex_shrink_0()
+            .rounded(px(999.0))
+            .bg(ca(t.status_err, 0x1E))
+            .border_1()
+            .border_color(ca(t.status_err, 0x80))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .font_family(theme::FONT_UI)
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(px(10.5))
+            .text_color(c(t.status_err))
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .hover(|s| s.bg(ca(t.status_err, 0x30)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, window, cx| {
+                    this.open_modal(ActiveModal::Update, window, cx);
+                }),
+            )
+            .child(render_refresh_glyph(t.status_err))
+            .child("Check Updates")
+            .into_any_element(),
+
+        UpdateStatus::Idle | UpdateStatus::UpToDate { .. } => div()
+            .id("tb-update-pill")
+            .h(px(21.0))
+            .px(px(10.0))
+            .flex_shrink_0()
+            .rounded(px(999.0))
+            .bg(ca(t.bg_elevated, 0xB8))
+            .border_1()
+            .border_color(c(t.border_subtle))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .font_family(theme::FONT_UI)
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(px(10.5))
+            .text_color(c(t.text_secondary))
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .hover(|s| {
+                s.bg(c(t.bg_hover))
+                    .border_color(c(t.border))
+                    .text_color(c(t.text_primary))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, window, cx| {
+                    this.open_update_modal_and_check(window, cx);
+                }),
+            )
+            .child(render_refresh_glyph(t.text_secondary))
+            .child("Check Updates")
+            .into_any_element(),
+    }
+}
+
+fn spinner_angle_rad() -> f32 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_secs_f32();
+    elapsed * std::f32::consts::TAU * 1.15
+}
+
+fn render_spinner_glyph(color_hex: u32) -> impl IntoElement {
+    let fg = c(color_hex);
+    let track = ca(color_hex, 0x36);
+    canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, _state, window, _cx| {
+            let x0: f32 = bounds.origin.x.into();
+            let y0: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let cx_p = x0 + w * 0.5;
+            let cy_p = y0 + h * 0.5;
+            let r = (w.min(h) * 0.5) - 1.1;
+
+            let mut bg_ring = PathBuilder::stroke(px(1.25));
+            let ring_steps = 20;
+            for i in 0..=ring_steps {
+                let a = (i as f32 / ring_steps as f32) * std::f32::consts::TAU;
+                let pt = point(px(cx_p + r * a.cos()), px(cy_p + r * a.sin()));
+                if i == 0 {
+                    bg_ring.move_to(pt);
+                } else {
+                    bg_ring.line_to(pt);
+                }
+            }
+            if let Ok(path) = bg_ring.build() {
+                window.paint_path(path, track);
+            }
+
+            let base = spinner_angle_rad();
+            let sweep = std::f32::consts::TAU * 0.68;
+            let arc_steps = 16;
+            let mut arc = PathBuilder::stroke(px(1.35));
+            for i in 0..=arc_steps {
+                let a = base + (i as f32 / arc_steps as f32) * sweep;
+                let pt = point(px(cx_p + r * a.cos()), px(cy_p + r * a.sin()));
+                if i == 0 {
+                    arc.move_to(pt);
+                } else {
+                    arc.line_to(pt);
+                }
+            }
+            if let Ok(path) = arc.build() {
+                window.paint_path(path, fg);
+            }
+        },
+    )
+    .w(px(11.0))
+    .h(px(11.0))
+    .flex_shrink_0()
+}
+
+fn render_arrow_right_glyph(color_hex: u32) -> impl IntoElement {
+    let col = c(color_hex);
+    canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, _state, window, _cx| {
+            let x0: f32 = bounds.origin.x.into();
+            let y0: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let mid_y = y0 + h * 0.5;
+
+            let mut shaft = PathBuilder::stroke(px(1.35));
+            shaft.move_to(point(px(x0 + 1.0), px(mid_y)));
+            shaft.line_to(point(px(x0 + w - 1.5), px(mid_y)));
+            if let Ok(path) = shaft.build() {
+                window.paint_path(path, col);
+            }
+
+            let mut head = PathBuilder::stroke(px(1.35));
+            head.move_to(point(px(x0 + w - 4.7), px(mid_y - 3.1)));
+            head.line_to(point(px(x0 + w - 1.3), px(mid_y)));
+            head.line_to(point(px(x0 + w - 4.7), px(mid_y + 3.1)));
+            if let Ok(path) = head.build() {
+                window.paint_path(path, col);
+            }
+        },
+    )
+    .w(px(10.5))
+    .h(px(10.0))
+    .flex_shrink_0()
+}
+
+fn render_refresh_glyph(color_hex: u32) -> impl IntoElement {
+    let col = c(color_hex);
+    canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, _state, window, _cx| {
+            let x0: f32 = bounds.origin.x.into();
+            let y0: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let cx_p = x0 + w * 0.5;
+            let cy_p = y0 + h * 0.5;
+            let r = (w.min(h) * 0.5) - 1.2;
+
+            let start = -0.55_f32;
+            let sweep = std::f32::consts::TAU * 0.78;
+            let steps = 16;
+            let mut arc = PathBuilder::stroke(px(1.15));
+            for i in 0..=steps {
+                let a = start - (i as f32 / steps as f32) * sweep;
+                let pt = point(px(cx_p + r * a.cos()), px(cy_p + r * a.sin()));
+                if i == 0 {
+                    arc.move_to(pt);
+                } else {
+                    arc.line_to(pt);
+                }
+            }
+            if let Ok(path) = arc.build() {
+                window.paint_path(path, col);
+            }
+
+            let tip_x = cx_p + r * start.cos();
+            let tip_y = cy_p + r * start.sin();
+            let mut head = PathBuilder::stroke(px(1.15));
+            head.move_to(point(px(tip_x - 2.6), px(tip_y - 0.1)));
+            head.line_to(point(px(tip_x + 0.1), px(tip_y + 0.1)));
+            head.line_to(point(px(tip_x - 0.2), px(tip_y - 2.6)));
+            if let Ok(path) = head.build() {
+                window.paint_path(path, col);
+            }
+        },
+    )
+    .w(px(10.5))
+    .h(px(10.5))
+    .flex_shrink_0()
 }
 
 fn render_close_glyph() -> impl IntoElement {

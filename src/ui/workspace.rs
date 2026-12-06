@@ -214,13 +214,47 @@ impl VoidWorkspace {
         if let Some(path) = launch.binary_path {
             ws.start_loading_binary(path, cx);
         }
-        if !launch.disable_auto_update
-            && !UpdaterConfig::is_auto_update_disabled_by_env()
-            && ws.state.updater_config.should_auto_check(now_unix_secs())
-        {
-            ws.start_update_check(false, cx);
+        if !launch.disable_auto_update && !UpdaterConfig::is_auto_update_disabled_by_env() {
+            if ws.state.updater_config.should_auto_check(now_unix_secs()) {
+                ws.start_update_check(false, cx);
+            }
+            ws.spawn_periodic_update_checker(cx);
         }
         ws
+    }
+
+    fn spawn_periodic_update_checker(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(300))
+                    .await;
+
+                let keep_alive = this
+                    .update(cx, |ws, cx| {
+                        if !ws.state.updater_config.auto_check_on_startup || ws.state.update_busy {
+                            return true;
+                        }
+                        if matches!(
+                            ws.state.update_status,
+                            UpdateStatus::Available(_)
+                                | UpdateStatus::Downloading { .. }
+                                | UpdateStatus::ReadyToApply { .. }
+                        ) {
+                            return true;
+                        }
+                        if ws.state.updater_config.should_auto_check(now_unix_secs()) {
+                            ws.start_update_check(false, cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_alive {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn open_update_modal_and_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -983,6 +1017,13 @@ impl VoidWorkspace {
                     );
                 }
             }
+        }
+
+        if matches!(
+            self.state.update_status,
+            UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+        ) {
+            changed = true;
         }
 
         if changed {

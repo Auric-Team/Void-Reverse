@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const DEFAULT_REPO_OWNER: &str = "Auric-Team";
 pub const DEFAULT_REPO_NAME: &str = "Void-Reverse";
 pub const DEFAULT_CHANNEL: &str = "win";
-pub const DEFAULT_CHECK_INTERVAL_SECS: u64 = 3_600;
+pub const DEFAULT_CHECK_INTERVAL_SECS: u64 = 300;
 pub const DEFAULT_API_BASE_URL: &str = "https://api.github.com";
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
