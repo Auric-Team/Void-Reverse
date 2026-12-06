@@ -31,7 +31,7 @@ if (-not $SkipAppBuild) {
     Write-Host "=== [2/6] Building Void-Reverse release binary ===" -ForegroundColor Cyan
     Push-Location $Root
     try {
-        cargo build --release --bin void-reverse
+        cargo build --offline --release --bin void-reverse
         if ($LASTEXITCODE -ne 0) { throw "void-reverse release build failed" }
     } finally {
         Pop-Location
