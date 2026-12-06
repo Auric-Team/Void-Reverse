@@ -2,7 +2,7 @@
 
 Native GPU-accelerated binary analysis workstation and decompiler in Rust + [GPUI](https://www.gpui.dev/).
 
-[![Release](https://img.shields.io/github/v/release/Auric-Team/Void-Reverse?include_prereleases&label=release&style=flat-square&color=38BDF8)](https://github.com/Auric-Team/Void-Reverse/releases/tag/alpha-0.0.1)
+[![Release](https://img.shields.io/github/v/release/Auric-Team/Void-Reverse?include_prereleases&label=release&style=flat-square&color=38BDF8)](https://github.com/Auric-Team/Void-Reverse/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-151A25?style=flat-square)](https://github.com/Auric-Team/Void-Reverse/releases)
 [![Language](https://img.shields.io/badge/rust-2024-151A25?style=flat-square)](https://www.rust-lang.org/)
 
@@ -42,7 +42,7 @@ Measured on Windows x64 (`release` build, multi-threaded `rayon` pipeline):
 
 ## Download
 
-Prebuilt Windows x64 binaries are available on the [Releases](https://github.com/Auric-Team/Void-Reverse/releases/tag/alpha-0.0.1) page.
+Prebuilt Windows x64 binaries are available on the [Releases](https://github.com/Auric-Team/Void-Reverse/releases/latest) page.
 
 ## Build from Source
 
@@ -70,3 +70,7 @@ void-reverse.exe [binary-path] [--view overview|split|disasm|decompile|graph|hex
 | `Ctrl+Shift+F` | Wildcard AOB scan | `P` | Patch bytes at VA |
 | `Space` | Cycle Disasm / Graph / Split | `X` | Toggle inspector |
 | `Alt+Left` / `Esc` | Navigate back / close modal | `Alt+Right` | Navigate forward |
+
+## MCP Integration
+
+Native Model Context Protocol support (107 tools, 13 resources, 8 prompts, plus live two-way GUI sync via loopback `mcp_bridge.json`) ships in [Void-Reverse-MCP](https://github.com/Auric-Team/Void-Reverse-MCP). Launch `void-reverse.exe` normally to enable the loopback IPC bridge, or opt out with `--no-mcp-bridge` / `VOID_REVERSE_DISABLE_MCP_BRIDGE=1`.
