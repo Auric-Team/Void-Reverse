@@ -370,6 +370,7 @@ pub struct LaunchOptions {
     pub theme: Option<ThemeId>,
     pub window_size: Option<(f32, f32)>,
     pub disable_auto_update: bool,
+    pub disable_mcp_bridge: bool,
 }
 
 #[allow(dead_code)]

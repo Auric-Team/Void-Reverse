@@ -122,7 +122,7 @@ fn save_ui_prefs(theme: ThemeId, recent_files: &[RecentBinary]) -> std::io::Resu
     Ok(())
 }
 
-fn modal_placeholder_for(modal: &ActiveModal, arch: Option<&Architecture>) -> String {
+pub(crate) fn modal_placeholder_for(modal: &ActiveModal, arch: Option<&Architecture>) -> String {
     match modal {
         ActiveModal::CommandPalette => {
             "Filter commands (e.g. export, graph, theme, sig)...".to_string()
@@ -164,6 +164,7 @@ fn parse_immediate_query(raw: &str) -> Option<i64> {
 
 pub struct VoidWorkspace {
     pub state: WorkspaceState,
+    mcp_bridge: Option<crate::ui::mcp_bridge::McpBridgeHandle>,
 }
 
 impl VoidWorkspace {
@@ -320,7 +321,10 @@ impl VoidWorkspace {
             active_update_coordinator: Some(initial_coordinator),
         };
 
-        let mut ws = Self { state };
+        let mut ws = Self {
+            state,
+            mcp_bridge: None,
+        };
         ws.state.sync_local_types_from_db();
 
         if let Some(v) = launch.view {
@@ -348,7 +352,58 @@ impl VoidWorkspace {
             }
             ws.spawn_periodic_update_checker(cx);
         }
+        if !launch.disable_mcp_bridge && !crate::ui::mcp_bridge::is_bridge_disabled_by_env() {
+            match crate::ui::mcp_bridge::McpBridgeHandle::start_default() {
+                Ok((handle, cmd_rx)) => {
+                    let quit_handle = handle.clone();
+                    cx.on_app_quit(move |_, _| {
+                        quit_handle.shutdown();
+                        async {}
+                    })
+                    .detach();
+                    ws.mcp_bridge = Some(handle);
+                    ws.spawn_mcp_bridge_task(cmd_rx, cx);
+                }
+                Err(e) => {
+                    log::warn!("MCP GUI bridge failed to start: {e}");
+                }
+            }
+        }
         ws
+    }
+
+    fn spawn_mcp_bridge_task(
+        &self,
+        cmd_rx: crossbeam_channel::Receiver<crate::ui::mcp_bridge::BridgeCommand>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let rx_step = cmd_rx.clone();
+                let next = cx
+                    .background_executor()
+                    .spawn(async move { rx_step.recv() })
+                    .await;
+                let Ok(cmd) = next else {
+                    break;
+                };
+                let alive = this
+                    .update(cx, |ws, cx| {
+                        let reply = crate::ui::mcp_bridge::dispatch_workspace_command(
+                            ws,
+                            &cmd.method,
+                            &cmd.params,
+                            cx,
+                        );
+                        let _ = cmd.reply_tx.send(reply);
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn spawn_periodic_update_checker(&self, cx: &mut Context<Self>) {
@@ -1523,7 +1578,7 @@ impl VoidWorkspace {
         self.ensure_decompiled(func_va);
     }
 
-    fn ensure_decompiled(&mut self, func_va: u64) {
+    pub(crate) fn ensure_decompiled(&mut self, func_va: u64) {
         if let Some(cached) = self.state.decompile_cache.get(&func_va) {
             self.state.active_decompiled = Some(cached.clone());
             return;
@@ -1538,7 +1593,7 @@ impl VoidWorkspace {
     /// Re-analyzes affected functions (disasm + CFG) using live patched bytes from the
     /// immutable in-memory original image snapshot so Disasm, CFG, Decompile, and Hex stay
     /// 100% consistent after patch or revert without synchronous disk I/O on the UI thread.
-    fn reapply_live_patches_for_va(&mut self, va: u64) {
+    pub(crate) fn reapply_live_patches_for_va(&mut self, va: u64) {
         let Some(analysis_arc) = self.state.analysis.as_ref() else {
             return;
         };
@@ -2826,7 +2881,7 @@ impl VoidWorkspace {
         cx.notify();
     }
 
-    fn resolve_goto_query(&self, q: &str) -> Option<u64> {
+    pub(crate) fn resolve_goto_query(&self, q: &str) -> Option<u64> {
         let trimmed = q.trim();
         if trimmed.is_empty() {
             return None;

@@ -102,6 +102,9 @@ fn parse_cli_args() -> LaunchOptions {
             "--no-auto-update" => {
                 opts.disable_auto_update = true;
             }
+            "--no-mcp-bridge" => {
+                opts.disable_mcp_bridge = true;
+            }
             flag if flag == void_reverse::updater::zip_updater::HELPER_CLEANUP_FLAG
                 || flag == void_reverse::updater::zip_updater::HELPER_CLEANUP_DIR_FLAG =>
             {

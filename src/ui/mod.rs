@@ -5,6 +5,7 @@ pub mod drawer;
 pub mod graph_view;
 pub mod hex_view;
 pub mod inspector;
+pub mod mcp_bridge;
 pub mod modals;
 pub mod nav_band;
 pub mod overview_view;

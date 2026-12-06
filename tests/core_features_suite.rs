@@ -337,7 +337,8 @@ fn test_type_db_struct_parsing_offsets_and_prototypes() {
 
 #[test]
 fn test_project_vrev_roundtrip_undo_redo_and_exporters() {
-    let fxc_path = Path::new(r"C:\Users\Abhi\Coding\projects\Void-Reverse\tools\fxc_shim.exe");
+    let fxc_buf = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools").join("fxc_shim.exe");
+    let fxc_path = fxc_buf.as_path();
     let img = Arc::new(load_binary(fxc_path).expect("load fxc_shim.exe"));
     let analysis = analyze_binary(img.clone(), None).expect("analyze fxc_shim.exe");
 

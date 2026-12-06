@@ -38,7 +38,7 @@ fn main() {
         format_utc_rfc3339(build_unix)
     );
 
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "gui"))]
     {
         println!("cargo:rerun-if-changed=resources/app.rc");
         println!("cargo:rerun-if-changed=resources/app.manifest.xml");

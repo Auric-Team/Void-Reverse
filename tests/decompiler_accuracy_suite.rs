@@ -253,7 +253,8 @@ fn test_real_libanogs_anosdkinit_decompiler_quality() {
 
 #[test]
 fn test_x64_segment_intrinsic_and_rep_stos_lifting() {
-    let fxc_path = Path::new(r"C:\Users\Abhi\Coding\projects\Void-Reverse\tools\fxc_shim.exe");
+    let fxc_buf = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools").join("fxc_shim.exe");
+    let fxc_path = fxc_buf.as_path();
     let img = Arc::new(load_binary(fxc_path).expect("load fxc_shim.exe"));
     let analysis = analyze_binary(img, None).expect("analyze fxc_shim.exe");
     let startup = analysis

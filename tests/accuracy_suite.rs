@@ -250,7 +250,8 @@ fn test_reject_so_c_source_files_gracefully() {
 
 #[test]
 fn test_pe64_x86_64_binaries() {
-    let fxc_path = Path::new(r"C:\Users\Abhi\Coding\projects\Void-Reverse\tools\fxc_shim.exe");
+    let fxc_buf = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools").join("fxc_shim.exe");
+    let fxc_path = fxc_buf.as_path();
     assert!(fxc_path.exists(), "fxc_shim.exe must exist");
 
     let image = Arc::new(load_binary(fxc_path).expect("load_binary(fxc_shim.exe)"));
@@ -308,7 +309,8 @@ fn test_pe64_x86_64_binaries() {
 
 #[test]
 fn test_project_annotations_and_patching() {
-    let fxc_path = Path::new(r"C:\Users\Abhi\Coding\projects\Void-Reverse\tools\fxc_shim.exe");
+    let fxc_buf = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools").join("fxc_shim.exe");
+    let fxc_path = fxc_buf.as_path();
     let image = Arc::new(load_binary(fxc_path).expect("load_binary(fxc_shim.exe)"));
     let analysis = analyze_binary(image.clone(), None).expect("analyze_binary(fxc_shim.exe)");
     let fn_info = analysis
@@ -408,7 +410,8 @@ fn test_crash_hardening_negative_inputs() {
     }
 
     // 4. Truncated PE64 header
-    let fxc_path = Path::new(r"C:\Users\Abhi\Coding\projects\Void-Reverse\tools\fxc_shim.exe");
+    let fxc_buf = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools").join("fxc_shim.exe");
+    let fxc_path = fxc_buf.as_path();
     let fxc_raw = std::fs::read(fxc_path).expect("read fxc_shim");
     let trunc_pe = tmp.join("void_reverse_trunc_pe.exe");
     std::fs::write(&trunc_pe, &fxc_raw[..128.min(fxc_raw.len())]).expect("write trunc pe");
