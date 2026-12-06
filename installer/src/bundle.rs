@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const PKG_MAGIC: &[u8; 8] = b"VREVPKG1";
-pub const APP_VERSION: &str = "0.1.0";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_NAME: &str = "Void-Reverse";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

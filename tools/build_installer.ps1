@@ -5,6 +5,7 @@
 #>
 param(
     [switch]$SkipAppBuild,
+    [switch]$Online,
     [string]$Version = ""
 )
 
@@ -46,11 +47,13 @@ foreach ($req in @("assets\app.ico", "assets\app.png", "README.md")) {
     }
 }
 
+$CargoModeFlag = if ($Online) { "--locked" } else { "--offline" }
+
 if (-not $SkipAppBuild) {
     Write-Host "=== [2/6] Building Void-Reverse release binary ===" -ForegroundColor Cyan
     Push-Location $Root
     try {
-        cargo build --offline --release --bin void-reverse
+        cargo build $CargoModeFlag --release --bin void-reverse
         if ($LASTEXITCODE -ne 0) { throw "void-reverse release build failed" }
     } finally {
         Pop-Location
@@ -65,7 +68,7 @@ if (-not (Test-Path $AppExe)) {
 }
 
 Write-Host "=== [3/6] Building native Uninstaller & Payload Packer ===" -ForegroundColor Cyan
-cargo build --offline --manifest-path (Join-Path $InstallerDir "Cargo.toml") --release --no-default-features --bin void-reverse-uninstall --bin pack-payload
+cargo build $CargoModeFlag --manifest-path (Join-Path $InstallerDir "Cargo.toml") --release --no-default-features --bin void-reverse-uninstall --bin pack-payload
 if ($LASTEXITCODE -ne 0) { throw "uninstaller/packer build failed" }
 
 $UninstExe = Join-Path $TargetDir "release\void-reverse-uninstall.exe"
@@ -81,7 +84,7 @@ Write-Host "=== [4/6] Compressing SHA-256 verified payload bundle ===" -Foregrou
 if ($LASTEXITCODE -ne 0) { throw "pack-payload failed" }
 
 Write-Host "=== [5/6] Building standalone Void-Reverse Setup wizard ===" -ForegroundColor Cyan
-cargo build --offline --manifest-path (Join-Path $InstallerDir "Cargo.toml") --release --features gui --bin void-reverse-setup
+cargo build $CargoModeFlag --manifest-path (Join-Path $InstallerDir "Cargo.toml") --release --features gui --bin void-reverse-setup
 if ($LASTEXITCODE -ne 0) { throw "void-reverse-setup build failed" }
 
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null

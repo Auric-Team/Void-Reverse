@@ -182,6 +182,27 @@ jobs:
           }
           & ".\tools\build_release.ps1" @argsList
 
+      - name: Build standalone Void-Reverse Setup installer and refresh SHA256SUMS.txt
+        env:
+          RELEASE_SEMVER: ${{ steps.meta.outputs.semver }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $ver = $env:RELEASE_SEMVER
+          & ".\tools\build_installer.ps1" -SkipAppBuild -Online -Version $ver
+          $setupSrc = "dist\Void-Reverse-Setup-$ver-x64.exe"
+          if (-not (Test-Path -LiteralPath $setupSrc)) {
+              throw "Standalone installer missing after build: $setupSrc"
+          }
+          Copy-Item -LiteralPath $setupSrc -Destination "Releases\Void-Reverse-Setup-$ver-x64.exe" -Force
+          $sumLines = New-Object System.Collections.Generic.List[string]
+          foreach ($f in (Get-ChildItem -LiteralPath "Releases" -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name)) {
+              $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              $sumLines.Add("$hash  $($f.Name)")
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "Releases").Path "SHA256SUMS.txt"), (($sumLines -join "`n") + "`n"), $utf8NoBom)
+
       - name: Verify required release assets exist
         env:
           RELEASE_SEMVER: ${{ steps.meta.outputs.semver }}
@@ -192,6 +213,7 @@ jobs:
           $required = @(
               "Releases\releases.win.json",
               "Releases\Void-Reverse-$ver-x64-portable.zip",
+              "Releases\Void-Reverse-Setup-$ver-x64.exe",
               "Releases\SHA256SUMS.txt"
           )
           foreach ($path in $required) {
