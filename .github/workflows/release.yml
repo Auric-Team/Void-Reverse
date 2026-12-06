@@ -1,0 +1,274 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0 or v0.2.0-alpha.1; leave blank to use v<Cargo.toml version>)"
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "Mark GitHub Release as pre-release (auto detects '-' in tag)"
+        required: false
+        type: choice
+        default: "auto"
+        options:
+          - "auto"
+          - "true"
+          - "false"
+      skip_tests:
+        description: "Skip cargo test before packaging"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-windows:
+    name: Build, Pack (Velopack + ZIP) & Publish Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: always
+      VOID_REVERSE_DISABLE_AUTO_UPDATE: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate release version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $inPackage = $false
+          $cargoVersion = $null
+          foreach ($line in Get-Content -LiteralPath "Cargo.toml") {
+              $t = $line.Trim()
+              if ($t -match '^\[([^\]]+)\]') {
+                  $inPackage = ($Matches[1].Trim() -eq "package")
+                  continue
+              }
+              if ($inPackage -and $t -match '^version\s*=\s*"([^"]+)"') {
+                  $cargoVersion = $Matches[1]
+                  break
+              }
+          }
+          if (-not $cargoVersion) {
+              throw "Unable to read [package].version from Cargo.toml"
+          }
+
+          if ($env:EVENT_NAME -eq "push") {
+              $tag = $env:REF_NAME.Trim()
+          } else {
+              $inputTag = if ($null -ne $env:INPUT_TAG) { $env:INPUT_TAG.Trim() } else { "" }
+              if ([string]::IsNullOrWhiteSpace($inputTag)) {
+                  $tag = "v$cargoVersion"
+              } elseif ($inputTag.StartsWith("v")) {
+                  $tag = $inputTag
+              } else {
+                  $tag = "v$inputTag"
+              }
+          }
+
+          $semver = $tag.TrimStart("v")
+          if ($semver -notmatch '^(\d+\.\d+\.\d+)(?:-([0-9A-Za-z.-]+))?$') {
+              throw "Release tag '$tag' is not valid NuGet/Velopack SemVer (expected vMAJOR.MINOR.PATCH[-prerelease])."
+          }
+          $tagCore = $Matches[1]
+          $tagHasPrerelease = -not [string]::IsNullOrWhiteSpace($Matches[2])
+
+          if ($semver -ne $cargoVersion) {
+              if ($tagHasPrerelease -and ($tagCore -eq $cargoVersion)) {
+                  Write-Host "::warning::Cargo.toml version ($cargoVersion) omits prerelease suffix from tag ($tag). Consider syncing Cargo.toml version to $semver."
+              } else {
+                  throw "Version mismatch: tag '$tag' (SemVer '$semver') does not match Cargo.toml [package].version '$cargoVersion'. Bump Cargo.toml before tagging."
+              }
+          }
+
+          $rcContent = Get-Content -LiteralPath "resources/app.rc" -Raw
+          if ($rcContent -match 'VALUE\s+"ProductVersion",\s+"([^"]+)"') {
+              $rcVer = $Matches[1]
+              if ($rcVer -ne $cargoVersion -and $rcVer -ne $tagCore) {
+                  Write-Host "::warning::resources/app.rc ProductVersion ($rcVer) differs from Cargo.toml ($cargoVersion)."
+              }
+          }
+
+          $prereleaseInput = if ($null -ne $env:INPUT_PRERELEASE) { $env:INPUT_PRERELEASE.Trim() } else { "auto" }
+          if ($env:EVENT_NAME -eq "workflow_dispatch" -and $prereleaseInput -ne "auto") {
+              $isPrerelease = $prereleaseInput
+          } else {
+              $isPrerelease = if ($tagHasPrerelease) { "true" } else { "false" }
+          }
+
+          $commitEpoch = (git show -s --format=%ct HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not ($commitEpoch -match '^\d+$')) {
+              $commitEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds().ToString()
+          }
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "semver=$semver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "source_date_epoch=$commitEpoch" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          Write-Host "Resolved release: tag=$tag semver=$semver cargo=$cargoVersion prerelease=$isPrerelease epoch=$commitEpoch"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run full Rust test suite
+        if: ${{ inputs.skip_tests != true }}
+        run: cargo test --locked
+
+      - name: Setup .NET 8 SDK for Velopack CLI
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install Velopack CLI (vpk)
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          dotnet tool install -g vpk
+          $toolsDir = Join-Path $env:USERPROFILE ".dotnet\tools"
+          $toolsDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & (Join-Path $toolsDir "vpk.exe") --version
+
+      - name: Build, audit PE imports, and package Velopack + Portable ZIP
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
+          RELEASE_SEMVER: ${{ steps.meta.outputs.semver }}
+          RELEASE_IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $argsList = @(
+              "-Version", $env:RELEASE_SEMVER,
+              "-Channel", "win",
+              "-OutputDir", "Releases",
+              "-RepoUrl", "https://github.com/$($env:REPO_SLUG)",
+              "-SkipTests",
+              "-RequireVelopack",
+              "-DownloadPriorFromGitHub"
+          )
+          if ($env:RELEASE_IS_PRERELEASE -eq "true") {
+              $argsList += "-Prerelease"
+          }
+          & ".\tools\build_release.ps1" @argsList
+
+      - name: Verify required release assets exist
+        env:
+          RELEASE_SEMVER: ${{ steps.meta.outputs.semver }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $ver = $env:RELEASE_SEMVER
+          $required = @(
+              "Releases\releases.win.json",
+              "Releases\Void-Reverse-$ver-x64-portable.zip",
+              "Releases\SHA256SUMS.txt"
+          )
+          foreach ($path in $required) {
+              if (-not (Test-Path -LiteralPath $path)) {
+                  throw "Required release asset missing: $path"
+              }
+          }
+          $releaseFiles = @(Get-ChildItem -LiteralPath "Releases" -File)
+          $escapedVer = [regex]::Escape($ver)
+          $requiredPatterns = [ordered]@{
+              "full Velopack .nupkg"    = "^VoidReverse-$escapedVer(-win)?-full\.nupkg$"
+              "Velopack Setup.exe"      = "^VoidReverse(-win)?-Setup\.exe$"
+              "Velopack Portable.zip"   = "^VoidReverse(-win)?-Portable\.zip$"
+          }
+          foreach ($label in $requiredPatterns.Keys) {
+              $pat = $requiredPatterns[$label]
+              $matched = @($releaseFiles | Where-Object { $_.Name -match $pat })
+              if ($matched.Count -eq 0) {
+                  throw "Required $label missing in Releases/ (expected pattern: $pat)"
+              }
+          }
+          $legacyReleases = @($releaseFiles | Where-Object { $_.Name -in @("RELEASES", "RELEASES-win") })
+          if ($legacyReleases.Count -eq 0) {
+              Write-Host "::notice::Legacy Squirrel RELEASES file was not emitted by vpk; continuing with releases.win.json."
+          }
+          Write-Host "All required Velopack + Portable ZIP + checksum assets verified."
+          Get-Content -LiteralPath "Releases\SHA256SUMS.txt"
+
+      - name: Upload workflow release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Void-Reverse-${{ steps.meta.outputs.semver }}-win-x64
+          path: Releases/*
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $tag = $env:RELEASE_TAG
+          $isPrerelease = $env:RELEASE_IS_PRERELEASE -eq "true"
+          $assets = @(Get-ChildItem -LiteralPath "Releases" -File | Sort-Object Name | ForEach-Object { $_.FullName })
+          if ($assets.Count -eq 0) {
+              throw "No assets found in Releases/ to publish"
+          }
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view $tag --repo $env:REPO_SLUG *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($releaseExists) {
+              Write-Host "Release $tag already exists; uploading assets with --clobber..."
+              gh release upload $tag @assets --repo $env:REPO_SLUG --clobber
+              if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+              gh release edit $tag --repo $env:REPO_SLUG "--prerelease=$($isPrerelease.ToString().ToLowerInvariant())"
+              if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+          } else {
+              Write-Host "Creating GitHub Release $tag (prerelease=$isPrerelease)..."
+              $createArgs = @(
+                  "release", "create", $tag
+              ) + $assets + @(
+                  "--repo", $env:REPO_SLUG,
+                  "--title", "Void-Reverse $tag",
+                  "--generate-notes"
+              )
+              if ($isPrerelease) {
+                  $createArgs += "--prerelease"
+              }
+              gh @createArgs
+              if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }

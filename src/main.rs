@@ -72,6 +72,7 @@ fn parse_cli_args() -> LaunchOptions {
                         "patch" => Some(ActiveModal::PatchBytes(0)),
                         "sigmaker" | "sig" => Some(ActiveModal::SigMaker(0)),
                         "addstruct" | "struct" => Some(ActiveModal::AddStruct),
+                        "update" | "updates" => Some(ActiveModal::Update),
                         "error" | "crash" => Some(ActiveModal::ErrorReport {
                             title: "Analysis / Export Diagnostic Report".to_string(),
                             cause: "Unable to parse `libcrashlytics-trampoline.so.c` as an executable binary: file is decompiled C source text, not ELF/PE/Mach-O machine code.".to_string(),
@@ -98,6 +99,14 @@ fn parse_cli_args() -> LaunchOptions {
             "--func" => {
                 opts.func = args.next();
             }
+            "--no-auto-update" => {
+                opts.disable_auto_update = true;
+            }
+            flag if flag == void_reverse::updater::zip_updater::HELPER_CLEANUP_FLAG
+                || flag == void_reverse::updater::zip_updater::HELPER_CLEANUP_DIR_FLAG =>
+            {
+                let _ = args.next();
+            }
             other if !other.starts_with("--") && opts.binary_path.is_none() => {
                 opts.binary_path = Some(arg);
             }
@@ -108,6 +117,8 @@ fn parse_cli_args() -> LaunchOptions {
 }
 
 fn main() {
+    void_reverse::updater::run_velopack_bootstrap();
+    void_reverse::updater::handle_internal_updater_args_or_cleanup();
     ui::crash_guard::install_crash_handlers();
     let launch = parse_cli_args();
 

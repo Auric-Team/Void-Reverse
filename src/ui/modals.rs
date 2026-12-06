@@ -287,6 +287,14 @@ pub fn palette_commands() -> &'static [PaletteCmd] {
                 w.close_modal(win, cx);
             },
         },
+        PaletteCmd {
+            label: "Check for Updates...",
+            category: "Options",
+            shortcut: "",
+            exec: |w, win, cx| {
+                w.open_update_modal_and_check(win, cx);
+            },
+        },
     ];
     CMDS
 }
@@ -505,6 +513,12 @@ pub fn render_modal_overlay(
             "",
             580.0,
         ),
+        ActiveModal::Update => (
+            "SOFTWARE UPDATE".to_string(),
+            "GitHub Releases auto-updater (Velopack / Portable ZIP)",
+            "",
+            580.0,
+        ),
         ActiveModal::ErrorReport { title, .. } => (
             title.clone(),
             "Void-Reverse caught an error / crash and preserved your session",
@@ -524,6 +538,9 @@ pub fn render_modal_overlay(
         ActiveModal::CommandPalette => render_command_palette(ws, window, cx).into_any_element(),
         ActiveModal::Xrefs(va) => render_xrefs_modal(ws, *va, window, cx).into_any_element(),
         ActiveModal::SigMaker(_) => render_sigmaker_modal(ws, cx).into_any_element(),
+        ActiveModal::Update => {
+            crate::ui::update_modal::render_update_modal(ws, cx).into_any_element()
+        }
         ActiveModal::ErrorReport {
             title,
             cause,

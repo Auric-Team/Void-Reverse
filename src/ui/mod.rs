@@ -14,4 +14,5 @@ pub mod text_input;
 pub mod theme;
 pub mod titlebar;
 pub mod types_view;
+pub mod update_modal;
 pub mod workspace;

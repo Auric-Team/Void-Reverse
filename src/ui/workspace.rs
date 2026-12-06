@@ -47,6 +47,10 @@ use void_reverse::core::types::{
     AnalysisProgress, AnalysisResult, AnalysisStage, BytePatch, ProjectAnnotations,
 };
 use void_reverse::decompiler::{decompile_function, export_all_to_c_file};
+use void_reverse::updater::{
+    APP_VERSION, ReleaseInfo, UpdateCheckOutcome, UpdateCoordinator, UpdateProgress,
+    UpdateReason, UpdateStage, UpdateStatus, UpdaterConfig, now_unix_secs,
+};
 
 pub struct VoidWorkspace {
     pub state: WorkspaceState,
@@ -56,6 +60,35 @@ impl VoidWorkspace {
     pub fn new(launch: LaunchOptions, cx: &mut Context<Self>) -> Self {
         let initial_theme = launch.theme.unwrap_or(ThemeId::Carbon);
         theme::set_active_theme(initial_theme);
+
+        let updater_config = UpdaterConfig::load_default();
+        let initial_coordinator = Arc::new(UpdateCoordinator::new(updater_config.clone()));
+        let update_backend = initial_coordinator.detect_backend();
+        let initial_update_status = if let Some(pending) =
+            initial_coordinator.pending_velopack_restart()
+        {
+            UpdateStatus::Available(ReleaseInfo {
+                version: pending.Version.clone(),
+                tag_name: format!("v{}", pending.Version),
+                name: format!("Void-Reverse v{}", pending.Version),
+                published_at: String::new(),
+                release_notes: pending.NotesMarkdown,
+                html_url: format!(
+                    "https://github.com/{}/{}/releases",
+                    updater_config.repo_owner, updater_config.repo_name
+                ),
+                is_prerelease: pending.Version.contains('-'),
+                download_size: (pending.Size > 0).then_some(pending.Size),
+                backend: update_backend,
+                asset_name: pending.FileName,
+                download_url: String::new(),
+                sha256: (!pending.SHA256.is_empty()).then_some(pending.SHA256),
+                reason: UpdateReason::NewerVersion,
+                is_delta: false,
+            })
+        } else {
+            UpdateStatus::Idle
+        };
 
         let state = WorkspaceState {
             analysis: None,
@@ -150,6 +183,14 @@ impl VoidWorkspace {
             recent_files: Vec::new(),
             root_focus: cx.focus_handle(),
             pending_launch: Some(launch.clone()),
+            updater_config,
+            update_backend,
+            update_status: initial_update_status,
+            update_busy: false,
+            checked_update: None,
+            staged_update: None,
+            update_apply_on_exit_armed: false,
+            active_update_coordinator: Some(initial_coordinator),
         };
 
         let mut ws = Self { state };
@@ -173,7 +214,298 @@ impl VoidWorkspace {
         if let Some(path) = launch.binary_path {
             ws.start_loading_binary(path, cx);
         }
+        if !launch.disable_auto_update
+            && !UpdaterConfig::is_auto_update_disabled_by_env()
+            && ws.state.updater_config.should_auto_check(now_unix_secs())
+        {
+            ws.start_update_check(false, cx);
+        }
         ws
+    }
+
+    pub fn open_update_modal_and_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_modal(ActiveModal::Update, window, cx);
+        if !self.state.update_busy
+            && matches!(
+                self.state.update_status,
+                UpdateStatus::Idle | UpdateStatus::UpToDate { .. } | UpdateStatus::Error { .. }
+            )
+        {
+            self.start_update_check(true, cx);
+        }
+    }
+
+    pub fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.state.update_busy {
+            return;
+        }
+        let coordinator = Arc::new(UpdateCoordinator::new(self.state.updater_config.clone()));
+        self.state.update_backend = coordinator.detect_backend();
+        self.state.active_update_coordinator = Some(coordinator.clone());
+        self.state.update_busy = true;
+        if manual
+            || !matches!(
+                self.state.update_status,
+                UpdateStatus::ReadyToApply { .. } | UpdateStatus::Downloading { .. }
+            )
+        {
+            self.state.update_status = UpdateStatus::Checking;
+        }
+
+        let (tx, rx) = crossbeam_channel::unbounded::<BgEvent>();
+        self.push_bg_receiver(rx, cx);
+
+        if let Err(e) = spawn_guarded_thread("void-update-check", move || {
+            match run_guarded("check_for_updates", || coordinator.check_for_updates()) {
+                Ok(Ok(outcome)) => {
+                    let _ = tx.send(BgEvent::UpdateCheckFinished { outcome, manual });
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(BgEvent::UpdateError {
+                        message: err.to_string(),
+                        retryable: err.is_retryable(),
+                        rate_limit_reset_unix: err.rate_limit_reset_unix(),
+                        manual,
+                    });
+                }
+                Err(panic_info) => {
+                    let _ = tx.send(BgEvent::WorkerPanic {
+                        task: "Update Check".to_string(),
+                        cause: panic_info.cause,
+                        details: format!(
+                            "Location: {}\n\n{}",
+                            panic_info.location, panic_info.backtrace
+                        ),
+                        log_path: panic_info.log_path,
+                    });
+                }
+            }
+        }) {
+            self.state.update_busy = false;
+            self.state.update_status = UpdateStatus::Error {
+                message: format!("Failed to spawn update worker: {e}"),
+                retryable: true,
+                rate_limit_reset_unix: None,
+            };
+        }
+        cx.notify();
+    }
+
+    pub fn start_update_download(&mut self, cx: &mut Context<Self>) {
+        if self.state.update_busy {
+            return;
+        }
+        let Some(checked) = self.state.checked_update.clone() else {
+            self.start_update_check(true, cx);
+            return;
+        };
+
+        let coordinator = self
+            .state
+            .active_update_coordinator
+            .clone()
+            .unwrap_or_else(|| Arc::new(UpdateCoordinator::new(self.state.updater_config.clone())));
+        self.state.active_update_coordinator = Some(coordinator.clone());
+        self.state.update_busy = true;
+
+        let info = checked.info.clone();
+        self.state.update_status = UpdateStatus::Downloading {
+            info: info.clone(),
+            progress: UpdateProgress::new(
+                UpdateStage::Downloading,
+                0.0,
+                0,
+                info.download_size,
+                format!("Downloading {}...", info.asset_name),
+            ),
+        };
+
+        let (tx, rx) = crossbeam_channel::unbounded::<BgEvent>();
+        self.push_bg_receiver(rx, cx);
+        let tx_prog = tx.clone();
+
+        if let Err(e) = spawn_guarded_thread("void-update-download", move || {
+            match run_guarded("download_and_stage", || {
+                coordinator.download_and_stage(&checked, |progress| {
+                    let _ = tx_prog.send(BgEvent::UpdateProgress {
+                        info: info.clone(),
+                        progress,
+                    });
+                })
+            }) {
+                Ok(Ok(staged)) => {
+                    let _ = tx.send(BgEvent::UpdateStaged(Box::new(staged)));
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(BgEvent::UpdateError {
+                        message: err.to_string(),
+                        retryable: err.is_retryable(),
+                        rate_limit_reset_unix: err.rate_limit_reset_unix(),
+                        manual: true,
+                    });
+                }
+                Err(panic_info) => {
+                    let _ = tx.send(BgEvent::WorkerPanic {
+                        task: "Update Download".to_string(),
+                        cause: panic_info.cause,
+                        details: format!(
+                            "Location: {}\n\n{}",
+                            panic_info.location, panic_info.backtrace
+                        ),
+                        log_path: panic_info.log_path,
+                    });
+                }
+            }
+        }) {
+            self.state.update_busy = false;
+            self.state.update_status = UpdateStatus::Error {
+                message: format!("Failed to spawn update download worker: {e}"),
+                retryable: true,
+                rate_limit_reset_unix: None,
+            };
+        }
+        cx.notify();
+    }
+
+    pub fn apply_staged_update(&mut self, restart: bool, cx: &mut Context<Self>) {
+        if self.state.update_apply_on_exit_armed {
+            if restart {
+                cx.quit();
+            }
+            return;
+        }
+        let Some(staged) = self.state.staged_update.clone() else {
+            self.set_status("No staged update ready to apply", true, cx);
+            return;
+        };
+
+        let coordinator = self
+            .state
+            .active_update_coordinator
+            .clone()
+            .unwrap_or_else(|| Arc::new(UpdateCoordinator::new(self.state.updater_config.clone())));
+
+        let res = if restart {
+            coordinator.prepare_apply_and_restart(&staged)
+        } else {
+            coordinator.prepare_apply_on_exit(&staged)
+        };
+
+        match res {
+            Ok(()) => {
+                if restart {
+                    cx.quit();
+                } else {
+                    self.state.update_apply_on_exit_armed = true;
+                    self.set_status(
+                        format!(
+                            "Update v{} armed — will install automatically on exit",
+                            staged.info.version
+                        ),
+                        false,
+                        cx,
+                    );
+                }
+            }
+            Err(err) => {
+                self.state.update_status = UpdateStatus::Error {
+                    message: err.to_string(),
+                    retryable: err.is_retryable(),
+                    rate_limit_reset_unix: err.rate_limit_reset_unix(),
+                };
+                self.set_status(format!("Failed to apply update: {err}"), true, cx);
+            }
+        }
+    }
+
+    pub fn skip_available_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let skipped = match &self.state.update_status {
+            UpdateStatus::Available(info) => Some(info.version.clone()),
+            _ => self
+                .state
+                .checked_update
+                .as_ref()
+                .map(|c| c.info.version.clone()),
+        };
+        let Some(ver) = skipped else {
+            return;
+        };
+        self.state.updater_config.skipped_version = Some(ver.clone());
+        let _ = self.state.updater_config.save_default();
+        self.state.checked_update = None;
+        self.state.update_status = UpdateStatus::UpToDate {
+            checked_at: self.state.updater_config.last_checked_unix,
+            current_version: self.current_update_version(),
+        };
+        self.close_modal(window, cx);
+        self.set_status(format!("Skipped update v{ver}"), false, cx);
+    }
+
+    pub fn current_update_version(&self) -> String {
+        self.state
+            .active_update_coordinator
+            .as_ref()
+            .map(|coord| coord.current_version())
+            .unwrap_or_else(|| APP_VERSION.to_string())
+    }
+
+    pub fn clear_skipped_version(&mut self, cx: &mut Context<Self>) {
+        self.state.updater_config.skipped_version = None;
+        let _ = self.state.updater_config.save_default();
+        self.set_status("Cleared skipped update version", false, cx);
+    }
+
+    pub fn toggle_auto_check_updates(&mut self, cx: &mut Context<Self>) {
+        self.state.updater_config.auto_check_on_startup =
+            !self.state.updater_config.auto_check_on_startup;
+        let enabled = self.state.updater_config.auto_check_on_startup;
+        if let Err(e) = self.state.updater_config.save_default() {
+            self.set_status(format!("Failed to save updater settings: {e}"), true, cx);
+            return;
+        }
+        self.set_status(
+            format!(
+                "Auto-check for updates: {}",
+                if enabled { "enabled" } else { "disabled" }
+            ),
+            false,
+            cx,
+        );
+    }
+
+    pub fn toggle_auto_download_updates(&mut self, cx: &mut Context<Self>) {
+        self.state.updater_config.auto_download = !self.state.updater_config.auto_download;
+        let enabled = self.state.updater_config.auto_download;
+        if let Err(e) = self.state.updater_config.save_default() {
+            self.set_status(format!("Failed to save updater settings: {e}"), true, cx);
+            return;
+        }
+        self.set_status(
+            format!(
+                "Auto-download updates: {}",
+                if enabled { "enabled" } else { "disabled" }
+            ),
+            false,
+            cx,
+        );
+    }
+
+    pub fn toggle_update_prereleases(&mut self, cx: &mut Context<Self>) {
+        self.state.updater_config.allow_prereleases =
+            !self.state.updater_config.allow_prereleases;
+        let enabled = self.state.updater_config.allow_prereleases;
+        if let Err(e) = self.state.updater_config.save_default() {
+            self.set_status(format!("Failed to save updater settings: {e}"), true, cx);
+            return;
+        }
+        self.set_status(
+            format!(
+                "Pre-release updates: {}",
+                if enabled { "enabled" } else { "disabled" }
+            ),
+            false,
+            cx,
+        );
     }
 
     pub fn set_theme(&mut self, id: ThemeId, cx: &mut Context<Self>) {
@@ -423,6 +755,9 @@ impl VoidWorkspace {
                             BgEvent::AnalysisFinished(_)
                                 | BgEvent::AobFinished(_)
                                 | BgEvent::ExportFinished(_)
+                                | BgEvent::UpdateCheckFinished { .. }
+                                | BgEvent::UpdateStaged(_)
+                                | BgEvent::UpdateError { .. }
                                 | BgEvent::WorkerPanic { .. }
                         );
                         events.push(ev);
@@ -506,6 +841,128 @@ impl VoidWorkspace {
                         ),
                     }
                 }
+                BgEvent::UpdateCheckFinished { outcome, manual } => {
+                    self.state.update_busy = false;
+                    self.state.updater_config.record_checked_now();
+                    let _ = self.state.updater_config.save_default();
+
+                    match outcome {
+                        UpdateCheckOutcome::UpToDate {
+                            checked_at,
+                            current_version,
+                            backend,
+                        } => {
+                            self.state.update_backend = backend;
+                            self.state.checked_update = None;
+                            if !matches!(self.state.update_status, UpdateStatus::ReadyToApply { .. })
+                            {
+                                self.state.update_status = UpdateStatus::UpToDate {
+                                    checked_at,
+                                    current_version: current_version.clone(),
+                                };
+                            }
+                            if manual {
+                                self.set_status(
+                                    format!("Void-Reverse v{current_version} is up to date"),
+                                    false,
+                                    cx,
+                                );
+                            }
+                        }
+                        UpdateCheckOutcome::RemoteIsEmpty {
+                            checked_at,
+                            backend,
+                        } => {
+                            self.state.update_backend = backend;
+                            self.state.checked_update = None;
+                            if !matches!(self.state.update_status, UpdateStatus::ReadyToApply { .. })
+                            {
+                                self.state.update_status = UpdateStatus::UpToDate {
+                                    checked_at,
+                                    current_version: self.current_update_version(),
+                                };
+                            }
+                            if manual {
+                                self.set_status(
+                                    "No published GitHub Releases found",
+                                    false,
+                                    cx,
+                                );
+                            }
+                        }
+                        UpdateCheckOutcome::UpdateAvailable(checked) => {
+                            let info = checked.info.clone();
+                            self.state.update_backend = info.backend;
+                            let is_skipped =
+                                self.state.updater_config.is_version_skipped(&info.version)
+                                    || self.state.updater_config.is_version_skipped(&info.tag_name);
+                            if !manual && is_skipped {
+                                if !matches!(
+                                    self.state.update_status,
+                                    UpdateStatus::ReadyToApply { .. }
+                                ) {
+                                    self.state.update_status = UpdateStatus::UpToDate {
+                                        checked_at: self.state.updater_config.last_checked_unix,
+                                        current_version: self.current_update_version(),
+                                    };
+                                }
+                            } else {
+                                self.state.checked_update = Some(*checked);
+                                self.state.update_status = UpdateStatus::Available(info.clone());
+                                self.set_status(
+                                    format!(
+                                        "Update v{} available ({})",
+                                        info.version,
+                                        info.backend.label()
+                                    ),
+                                    false,
+                                    cx,
+                                );
+                                if self.state.updater_config.auto_download && !is_skipped {
+                                    self.start_update_download(cx);
+                                }
+                            }
+                        }
+                    }
+                }
+                BgEvent::UpdateProgress { info, progress } => {
+                    self.state.update_status = UpdateStatus::Downloading { info, progress };
+                }
+                BgEvent::UpdateStaged(staged) => {
+                    self.state.update_busy = false;
+                    let info = staged.info.clone();
+                    let staged_path = staged.staged_path.clone();
+                    self.state.staged_update = Some(*staged);
+                    self.state.update_apply_on_exit_armed = false;
+                    self.state.update_status = UpdateStatus::ReadyToApply {
+                        info: info.clone(),
+                        staged_path,
+                    };
+                    self.set_status(
+                        format!(
+                            "Update v{} verified and staged — click Restart to Update",
+                            info.version
+                        ),
+                        false,
+                        cx,
+                    );
+                }
+                BgEvent::UpdateError {
+                    message,
+                    retryable,
+                    rate_limit_reset_unix,
+                    manual,
+                } => {
+                    self.state.update_busy = false;
+                    self.state.update_status = UpdateStatus::Error {
+                        message: message.clone(),
+                        retryable,
+                        rate_limit_reset_unix,
+                    };
+                    if manual || matches!(self.state.modal, ActiveModal::Update) {
+                        self.set_status(format!("Update check failed: {message}"), true, cx);
+                    }
+                }
                 BgEvent::WorkerPanic {
                     task,
                     cause,
@@ -516,6 +973,7 @@ impl VoidWorkspace {
                     self.state.progress = None;
                     self.state.aob_scanning = false;
                     self.state.export_progress = None;
+                    self.state.update_busy = false;
                     self.show_error_report(
                         format!("Recovered Crash in {task}"),
                         cause,
@@ -1216,7 +1674,7 @@ impl VoidWorkspace {
         match verb.as_str() {
             "help" | "?" => {
                 self.push_console_reply(
-                    "Commands: help | info | goto <va|name> | sig | sections | funcs [q] | theme <carbon|ida|binja> | clear",
+                    "Commands: help | info | goto <va|name> | sig | sections | funcs [q] | theme <carbon|ida|binja> | update [check|status] | clear",
                     false,
                 );
             }
@@ -1310,6 +1768,68 @@ impl VoidWorkspace {
                     self.push_console_reply(format!("Switched theme to {}", tid.label()), false);
                 } else {
                     self.push_console_reply("Usage: theme <carbon|ida|binja>", true);
+                }
+            }
+            "update" | "updates" => {
+                let sub = parts.get(1).copied().unwrap_or("status").to_ascii_lowercase();
+                match sub.as_str() {
+                    "check" => {
+                        if self.state.update_busy {
+                            self.push_console_reply("Updater is already running.", false);
+                        } else {
+                            self.start_update_check(true, cx);
+                            self.push_console_reply(
+                                format!(
+                                    "Checking GitHub Releases ({}/{})...",
+                                    self.state.updater_config.repo_owner,
+                                    self.state.updater_config.repo_name
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                    "status" => {
+                        let status_text = match &self.state.update_status {
+                            UpdateStatus::Idle => "idle".to_string(),
+                            UpdateStatus::Checking => "checking".to_string(),
+                            UpdateStatus::UpToDate { current_version, .. } => {
+                                format!("up-to-date (v{current_version})")
+                            }
+                            UpdateStatus::Available(info) => {
+                                format!("available: v{} ({})", info.version, info.asset_name)
+                            }
+                            UpdateStatus::Downloading { info, progress } => format!(
+                                "updating v{}: {} ({:.0}%)",
+                                info.version,
+                                progress.stage.label(),
+                                progress.percent
+                            ),
+                            UpdateStatus::ReadyToApply { info, .. } => {
+                                if self.state.update_apply_on_exit_armed {
+                                    format!("v{} armed for exit", info.version)
+                                } else {
+                                    format!("v{} staged & ready to restart", info.version)
+                                }
+                            }
+                            UpdateStatus::Error { message, .. } => format!("error: {message}"),
+                        };
+                        let current_ver = self.current_update_version();
+                        self.push_console_reply(
+                            format!(
+                                "v{} | backend={} | status={} | auto_check={} auto_download={} prereleases={}",
+                                current_ver,
+                                self.state.update_backend.label(),
+                                status_text,
+                                self.state.updater_config.auto_check_on_startup,
+                                self.state.updater_config.auto_download,
+                                self.state.updater_config.allow_prereleases,
+                            ),
+                            false,
+                        );
+                    }
+                    _ => {
+                        self.push_console_reply("Usage: update [check|status]", true);
+                    }
                 }
             }
             _ => {
@@ -1798,6 +2318,7 @@ impl VoidWorkspace {
                 }
             }
             ActiveModal::SigMaker(_)
+            | ActiveModal::Update
             | ActiveModal::ErrorReport { .. }
             | ActiveModal::CommandPalette
             | ActiveModal::Xrefs(_)
@@ -1877,6 +2398,12 @@ impl VoidWorkspace {
 
         // 1. Route to active modal (with Up/Down navigation for CommandPalette & Xrefs!)
         if !matches!(self.state.modal, ActiveModal::None) {
+            if matches!(self.state.modal, ActiveModal::Update) {
+                if ev.keystroke.key == "escape" {
+                    self.close_modal(window, cx);
+                }
+                return;
+            }
             if matches!(
                 self.state.modal,
                 ActiveModal::SigMaker(_) | ActiveModal::ErrorReport { .. }
@@ -2672,7 +3199,41 @@ impl VoidWorkspace {
                                 }),
                             )
                             .child(self.state.theme.label()),
-                    ),
+                    )
+                    .child({
+                        let current_ver = self.current_update_version();
+                        let (ver_label, ver_fg) = match &self.state.update_status {
+                            UpdateStatus::ReadyToApply { info, .. } => (
+                                format!("v{current_ver} -> v{}", info.version),
+                                t.status_ok,
+                            ),
+                            UpdateStatus::Available(info) => (
+                                format!("v{current_ver} -> v{}", info.version),
+                                t.accent,
+                            ),
+                            UpdateStatus::Downloading { progress, .. } => (
+                                format!("v{current_ver} ({:.0}%)", progress.percent.clamp(0.0, 100.0)),
+                                t.accent,
+                            ),
+                            _ => (format!("v{current_ver}"), t.text_muted),
+                        };
+                        div()
+                            .id("sb-app-version")
+                            .px(px(5.0))
+                            .rounded(px(2.0))
+                            .bg(c(t.bg_elevated))
+                            .text_size(px(9.5))
+                            .text_color(c(ver_fg))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(c(t.text_primary)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, window, cx| {
+                                    this.open_modal(ActiveModal::Update, window, cx);
+                                }),
+                            )
+                            .child(ver_label)
+                    }),
             )
             .child(
                 div()

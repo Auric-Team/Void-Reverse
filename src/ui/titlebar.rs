@@ -19,6 +19,7 @@ fn app_icon_image() -> Arc<Image> {
 use crate::ui::state::{ActiveMenu, ActiveModal, BottomTab, SearchMode, SidebarTab, ViewMode};
 use crate::ui::theme::{self, ThemeId, c, ca};
 use crate::ui::workspace::VoidWorkspace;
+use void_reverse::updater::UpdateStatus;
 
 pub const TITLEBAR_HEIGHT: f32 = 30.0;
 const CONTROL_BTN_WIDTH: f32 = 44.0;
@@ -54,6 +55,33 @@ pub fn render_titlebar(
         s
     } else {
         "Binary Analysis Workstation".to_string()
+    };
+
+    let update_pill: Option<(String, u32, u32)> = match &ws.state.update_status {
+        UpdateStatus::Available(info) => {
+            Some((format!("v{} available", info.version), t.accent, t.accent_dim))
+        }
+        UpdateStatus::Downloading { progress, .. } => Some((
+            format!("Updating {:.0}%", progress.percent.clamp(0.0, 100.0)),
+            t.accent,
+            t.accent_dim,
+        )),
+        UpdateStatus::ReadyToApply { info, .. } => {
+            if ws.state.update_apply_on_exit_armed {
+                Some((
+                    format!("v{} on exit", info.version),
+                    t.status_ok,
+                    t.bg_elevated,
+                ))
+            } else {
+                Some((
+                    "Restart to Update".to_string(),
+                    t.status_ok,
+                    t.bg_elevated,
+                ))
+            }
+        }
+        _ => None,
     };
 
     div()
@@ -167,6 +195,34 @@ pub fn render_titlebar(
                         ),
                 ),
         )
+        // Subtle update status pill (only visible when an update is active)
+        .children(update_pill.map(|(label, fg, bg_col)| {
+            div()
+                .id("tb-update-pill")
+                .h(px(20.0))
+                .px(px(7.0))
+                .mr(px(6.0))
+                .flex_shrink_0()
+                .rounded(px(2.0))
+                .bg(c(bg_col))
+                .border_1()
+                .border_color(c(fg))
+                .flex()
+                .items_center()
+                .font_family(theme::FONT_MONO)
+                .text_size(px(10.0))
+                .text_color(c(fg))
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .hover(|s| s.bg(c(t.bg_hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, window, cx| {
+                        this.open_modal(ActiveModal::Update, window, cx);
+                    }),
+                )
+                .child(label)
+        }))
         // Right Windows native caption buttons
         .child(
             div()
@@ -713,6 +769,31 @@ pub fn render_menu_dropdown_overlay(
                 Box::new(|w, _win, cx| {
                     w.state.show_stack_delta = !w.state.show_stack_delta;
                     cx.notify();
+                }),
+            ));
+            v.push(MenuEntry::Sep);
+            v.push(MenuEntry::Action(
+                "Check for Updates...".into(),
+                "",
+                false,
+                Box::new(|w, win, cx| {
+                    w.open_update_modal_and_check(win, cx);
+                }),
+            ));
+            v.push(MenuEntry::Action(
+                "Auto-Check for Updates".into(),
+                "",
+                ws.state.updater_config.auto_check_on_startup,
+                Box::new(|w, _win, cx| {
+                    w.toggle_auto_check_updates(cx);
+                }),
+            ));
+            v.push(MenuEntry::Action(
+                "Include Pre-Releases".into(),
+                "",
+                ws.state.updater_config.allow_prereleases,
+                Box::new(|w, _win, cx| {
+                    w.toggle_update_prereleases(cx);
                 }),
             ));
             v

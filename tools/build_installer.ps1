@@ -1,10 +1,11 @@
 <#
 .SYNOPSIS
     Builds the production standalone Windows installer:
-    dist\Void-Reverse-Setup-0.1.0-x64.exe
+    dist\Void-Reverse-Setup-<version>-x64.exe
 #>
 param(
-    [switch]$SkipAppBuild
+    [switch]$SkipAppBuild,
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,7 +14,25 @@ $InstallerDir = Join-Path $Root "installer"
 $TargetDir = Join-Path $Root "target"
 $DistDir = Join-Path $Root "dist"
 $PayloadPath = Join-Path $InstallerDir "payload\bundle.vpkg"
-$Version = "0.1.0"
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $inPackage = $false
+    foreach ($line in Get-Content -LiteralPath (Join-Path $Root "Cargo.toml")) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^\[([^\]]+)\]') {
+            $inPackage = ($Matches[1].Trim() -eq 'package')
+            continue
+        }
+        if ($inPackage -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+            $Version = $Matches[1]
+            break
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($Version)) {
+        throw "Failed to read [package].version from Cargo.toml"
+    }
+}
+$Version = $Version.Trim().TrimStart('v')
 $OutExe = Join-Path $DistDir "Void-Reverse-Setup-$Version-x64.exe"
 
 $env:CARGO_TARGET_DIR = $TargetDir

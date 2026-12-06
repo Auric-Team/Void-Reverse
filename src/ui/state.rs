@@ -11,6 +11,10 @@ use void_reverse::core::types::{
     Instruction, ProjectAnnotations, StringEntry, SymbolInfo,
 };
 use void_reverse::decompiler::DecompiledFunction;
+use void_reverse::updater::{
+    CheckedUpdate, ReleaseInfo, StagedUpdate, UpdateBackend, UpdateCheckOutcome, UpdateCoordinator,
+    UpdateProgress, UpdateStatus, UpdaterConfig,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -227,6 +231,7 @@ pub enum ActiveModal {
     CommandPalette,
     PatchBytes(u64),
     SigMaker(u64),
+    Update,
     ErrorReport {
         title: String,
         cause: String,
@@ -363,6 +368,7 @@ pub struct LaunchOptions {
     pub func: Option<String>,
     pub theme: Option<ThemeId>,
     pub window_size: Option<(f32, f32)>,
+    pub disable_auto_update: bool,
 }
 
 #[allow(dead_code)]
@@ -405,6 +411,21 @@ pub enum BgEvent {
     AobFinished(Result<Vec<AobMatch>, String>),
     ExportProgress(f32, String),
     ExportFinished(Result<(String, usize, u64), String>),
+    UpdateCheckFinished {
+        outcome: UpdateCheckOutcome,
+        manual: bool,
+    },
+    UpdateProgress {
+        info: ReleaseInfo,
+        progress: UpdateProgress,
+    },
+    UpdateStaged(Box<StagedUpdate>),
+    UpdateError {
+        message: String,
+        retryable: bool,
+        rate_limit_reset_unix: Option<u64>,
+        manual: bool,
+    },
     WorkerPanic {
         task: String,
         cause: String,
@@ -532,6 +553,16 @@ pub struct WorkspaceState {
     pub recent_files: Vec<RecentBinary>,
     pub root_focus: FocusHandle,
     pub pending_launch: Option<LaunchOptions>,
+
+    // Auto-updater state
+    pub updater_config: UpdaterConfig,
+    pub update_backend: UpdateBackend,
+    pub update_status: UpdateStatus,
+    pub update_busy: bool,
+    pub checked_update: Option<CheckedUpdate>,
+    pub staged_update: Option<StagedUpdate>,
+    pub update_apply_on_exit_armed: bool,
+    pub active_update_coordinator: Option<Arc<UpdateCoordinator>>,
 }
 
 impl WorkspaceState {
