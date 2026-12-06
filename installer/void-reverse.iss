@@ -1,6 +1,6 @@
 ; Optional Inno Setup 6 script for CI/CD packaging of Void-Reverse
 #define MyAppName "Void-Reverse"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.2.2"
 #define MyAppPublisher "Void-Reverse"
 #define MyAppExeName "void-reverse.exe"
 

@@ -5,8 +5,8 @@
 1 24 "resources/setup.manifest.xml"
 
 1 VERSIONINFO
-FILEVERSION     0,2,0,0
-PRODUCTVERSION  0,2,0,0
+FILEVERSION     0,2,2,0
+PRODUCTVERSION  0,2,2,0
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 FILEFLAGS       0
 FILEOS          VOS_NT_WINDOWS32
@@ -19,11 +19,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "Void-Reverse"
             VALUE "FileDescription",  "Void-Reverse - Binary Analysis & Decompiler Workstation Setup"
-            VALUE "FileVersion",      "0.2.0.0"
+            VALUE "FileVersion",      "0.2.2.0"
             VALUE "InternalName",     "void-reverse-setup"
-            VALUE "OriginalFilename", "Void-Reverse-Setup-0.2.0-x64.exe"
+            VALUE "OriginalFilename", "Void-Reverse-Setup-0.2.2-x64.exe"
             VALUE "ProductName",      "Void-Reverse"
-            VALUE "ProductVersion",   "0.2.0"
+            VALUE "ProductVersion",   "0.2.2"
         END
     END
     BLOCK "VarFileInfo"
