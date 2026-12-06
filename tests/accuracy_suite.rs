@@ -8,15 +8,28 @@ use void_reverse::core::project::{export_patched_binary, load_project, save_proj
 use void_reverse::core::types::{
     Architecture, BinaryFormat, BytePatch, ProjectAnnotations, XrefKind,
 };
-use void_reverse::decompiler::{decompile_function, export_all_to_c};
+use void_reverse::decompiler::{decompile_function, export_all_to_c, export_all_to_c_file};
+
+fn resolve_test_lib(name: &str) -> Option<std::path::PathBuf> {
+    for dir in [
+        r"C:\Users\Abhi\Coding\projects\void\helper\lioslibs",
+        r"C:\Users\Abhi\Coding\projects\lib",
+    ] {
+        let p = Path::new(dir).join(name);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
 
 #[test]
 fn test_elf64_aarch64_libanogs_accuracy() {
-    let path = Path::new(r"C:\Users\Abhi\Coding\projects\lib\libanogs.so");
-    if !path.exists() {
+    let Some(path_buf) = resolve_test_lib("libanogs.so") else {
         eprintln!("skipping libanogs.so test: file not found");
         return;
-    }
+    };
+    let path = path_buf.as_path();
 
     let image = Arc::new(load_binary(path).expect("load_binary(libanogs.so)"));
     assert_eq!(image.format, BinaryFormat::Elf64);
@@ -152,11 +165,11 @@ fn test_elf64_aarch64_libanogs_accuracy() {
 
 #[test]
 fn test_large_binary_stress_libil2cpp() {
-    let path = Path::new(r"C:\Users\Abhi\Coding\projects\lib\libil2cpp.so");
-    if !path.exists() {
+    let Some(path_buf) = resolve_test_lib("libil2cpp.so") else {
         eprintln!("skipping libil2cpp.so stress test: file not found");
         return;
-    }
+    };
+    let path = path_buf.as_path();
 
     let image = Arc::new(load_binary(path).expect("load_binary(libil2cpp.so)"));
     assert_eq!(image.format, BinaryFormat::Elf64);
@@ -183,6 +196,56 @@ fn test_large_binary_stress_libil2cpp() {
         "expected > 1,000 strings in libil2cpp.so, got {}",
         analysis.strings.len()
     );
+
+    // End-to-end streaming export_all_to_c_file stress test on 44.3 MB libil2cpp.so (0 panics)
+    let out_c = std::env::temp_dir().join("void_reverse_qa_libil2cpp_stream.c");
+    let t1 = Instant::now();
+    let stats = export_all_to_c_file(&analysis, &ProjectAnnotations::default(), &out_c, |_, _| {})
+        .expect("export_all_to_c_file(libil2cpp.so)");
+    println!(
+        "[libil2cpp.so export] funcs={}, failed={}, lines={}, bytes={}, elapsed={} ms",
+        stats.functions_exported,
+        stats.failed_functions,
+        stats.total_lines,
+        stats.bytes_written,
+        t1.elapsed().as_millis()
+    );
+    assert_eq!(stats.failed_functions, 0, "libil2cpp.so export must have 0 failed functions");
+    assert_eq!(stats.functions_exported, analysis.functions.len());
+    assert!(stats.bytes_written > 10_000_000, "expected >10MB C output");
+    // Spot-check file header & structure without loading whole 136MB file into RAM
+    let mut head_buf = vec![0u8; 4096];
+    let mut f = std::fs::File::open(&out_c).expect("open exported libil2cpp.c");
+    let n = std::io::Read::read(&mut f, &mut head_buf).expect("read header");
+    let head = String::from_utf8_lossy(&head_buf[..n]);
+    assert!(head.contains("include <defs.h>"), "missing defs.h header");
+    assert!(head.contains("// Function declarations"), "missing Function declarations");
+    drop(f);
+    let _ = std::fs::remove_file(&out_c);
+}
+
+#[test]
+fn test_reject_so_c_source_files_gracefully() {
+    let real_so_c = Path::new(r"C:\Users\Abhi\Coding\projects\void\helper\libs\libcrashlytics-trampoline.so.c");
+    let fallback_path = std::env::temp_dir().join("void_reverse_qa_fake.so.c");
+    let target = if real_so_c.exists() {
+        real_so_c.to_path_buf()
+    } else {
+        std::fs::write(&fallback_path, "/* decompiled C file */\nint main(void) { return 0; }\n")
+            .expect("write fake .so.c");
+        fallback_path.clone()
+    };
+
+    let err = load_binary(&target).expect_err(".so.c text file must fail cleanly, never panic");
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    assert!(
+        msg.contains(".so.c") || msg.contains("text") || msg.contains("source") || msg.contains("executable"),
+        "expected informative diagnostic for .so.c file, got: {msg}"
+    );
+
+    if fallback_path.exists() {
+        let _ = std::fs::remove_file(&fallback_path);
+    }
 }
 
 #[test]
@@ -226,6 +289,20 @@ fn test_pe64_x86_64_binaries() {
             k32_analysis.functions.len() > 500,
             "expected > 500 functions in kernel32.dll"
         );
+        // Regression (#28): CreateFileW 6-byte IAT thunk `FF 25 .. 00` must NOT be truncated to 5B / `db 0xff`
+        if let Some(cfw) = k32_analysis.functions.iter().find(|f| f.name == "CreateFileW") {
+            assert!(
+                cfw.size >= 6,
+                "kernel32 CreateFileW thunk must be >= 6 bytes, got {}",
+                cfw.size
+            );
+            let insns = k32_analysis.disasm_by_func.get(&cfw.va).expect("CreateFileW disasm");
+            assert!(
+                insns.first().is_some_and(|i| i.mnemonic != "db"),
+                "CreateFileW first instruction must decode cleanly (not db), got {:?}",
+                insns.first()
+            );
+        }
     }
 }
 
@@ -259,6 +336,7 @@ fn test_project_annotations_and_patching() {
             patched: patch_bytes.clone(),
             note: Some("QA NOP patch".to_string()),
         }],
+        ..ProjectAnnotations::default()
     };
 
     let proj_path = std::env::temp_dir().join("void_reverse_qa_test.voidproj");
@@ -321,9 +399,8 @@ fn test_crash_hardening_negative_inputs() {
     let _ = std::fs::remove_file(&garbage_path);
 
     // 3. Truncated ELF64 header
-    let libanogs = Path::new(r"C:\Users\Abhi\Coding\projects\lib\libanogs.so");
-    if libanogs.exists() {
-        let full = std::fs::read(libanogs).expect("read libanogs");
+    if let Some(libanogs) = resolve_test_lib("libanogs.so") {
+        let full = std::fs::read(&libanogs).expect("read libanogs");
         let trunc_elf = tmp.join("void_reverse_trunc_elf.so");
         std::fs::write(&trunc_elf, &full[..40.min(full.len())]).expect("write trunc elf");
         assert!(load_binary(&trunc_elf).is_err(), "truncated ELF must return Err");
@@ -445,9 +522,8 @@ fn test_pe32_x86_and_gcc_c_export_regression() {
     }
 
     // 3. ELF64 AArch64: libanogs.so full .c GCC syntax check
-    let anogs = Path::new(r"C:\Users\Abhi\Coding\projects\lib\libanogs.so");
-    if anogs.exists() && gcc.exists() {
-        let img = Arc::new(load_binary(anogs).expect("load libanogs.so"));
+    if let (Some(anogs), true) = (resolve_test_lib("libanogs.so"), gcc.exists()) {
+        let img = Arc::new(load_binary(&anogs).expect("load libanogs.so"));
         let analysis = analyze_binary(img, None).expect("analyze libanogs.so");
         let out_c = tmp.join("void_reverse_qa_anogs_gcc.c");
         export_all_to_c(&analysis, &ProjectAnnotations::default(), &out_c, |_, _| {})

@@ -1,36 +1,52 @@
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::TryRecvError;
 use gpui::{
-    Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    ScrollStrategy, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div, px,
-    uniform_list,
+    Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollStrategy, Styled,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder, px,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use void_reverse::core::analyzer::{analyze_binary, scan_aob};
-use void_reverse::core::loader::load_binary;
-use void_reverse::core::project::{export_patched_binary, load_project, save_project};
-use void_reverse::core::types::{
-    AnalysisProgress, AnalysisResult, AnalysisStage, BytePatch, ProjectAnnotations, RelroLevel,
-};
-use void_reverse::decompiler::{decompile_function, export_all_to_c};
+use crate::ui::crash_guard::{run_guarded, spawn_guarded_thread, write_crash_log};
 use crate::ui::decompile_view::render_decompile_view;
 use crate::ui::disasm_view::render_disasm_view;
-use crate::ui::graph_view::{center_graph_pan_x, compute_graph_layout, render_graph_view};
+use crate::ui::drawer::render_bottom_drawer;
+use crate::ui::graph_view::{
+    center_graph_pan_x, compute_graph_layout, render_callgraph_view, render_graph_view,
+};
 use crate::ui::hex_view::render_hex_view;
 use crate::ui::inspector::render_inspector;
-use crate::ui::modals::render_modal_overlay;
+use crate::ui::modals::{
+    collect_modal_xrefs, filtered_palette_indices, palette_commands, render_modal_overlay,
+};
+use crate::ui::nav_band::render_nav_band;
+use crate::ui::overview_view::render_overview_view;
 use crate::ui::sidebar::render_sidebar;
 use crate::ui::state::{
-    ActiveModal, BgEvent, BottomTab, DisasmRow, LaunchOptions, RecentBinary, SidebarTab, SortField,
-    ViewMode, WorkspaceState,
+    ActiveMenu, ActiveModal, BgEvent, BottomTab, ConsoleLine, DisasmRow, DragSplitter,
+    LaunchOptions, SearchMode, SearchResultRow, SidebarTab, SortField, UndoAction, ViewMode,
+    WorkspaceState, default_local_types, parse_c_struct_def,
 };
 use crate::ui::text_input::{TextInputOutcome, TextInputState};
-use crate::ui::theme::{self, c, ca};
+use crate::ui::theme::{self, ThemeId, c, ca};
+use crate::ui::titlebar::{render_menu_dropdown_overlay, render_titlebar};
+use crate::ui::types_view::render_types_view;
+use void_reverse::core::analyzer::{analyze_binary, reanalyze_after_patches, scan_aob};
+use void_reverse::core::loader::load_binary;
+use void_reverse::core::project::{
+    export_disasm_asm as core_export_disasm_asm, export_ghidra_python, export_ida_idc,
+    export_patched_binary, export_symbols_json as core_export_symbols_json, load_project,
+    save_project,
+};
+use void_reverse::core::search::{search_immediate, search_instructions, search_text};
+use void_reverse::core::signatures::generate_signature;
+use void_reverse::core::types::{
+    AnalysisProgress, AnalysisResult, AnalysisStage, BytePatch, ProjectAnnotations,
+};
+use void_reverse::decompiler::{decompile_function, export_all_to_c_file};
 
 pub struct VoidWorkspace {
     pub state: WorkspaceState,
@@ -38,55 +54,59 @@ pub struct VoidWorkspace {
 
 impl VoidWorkspace {
     pub fn new(launch: LaunchOptions, cx: &mut Context<Self>) -> Self {
-        let mut recent_files = Vec::new();
-        for candidate in [
-            r"C:\Users\Abhi\Coding\projects\lib\libanogs.so",
-            r"C:\Users\Abhi\Coding\projects\lib\libil2cpp.so",
-            r"C:\Users\Abhi\Coding\projects\Void-Reverse\tools\fxc_shim.exe",
-        ] {
-            let p = Path::new(candidate);
-            if p.exists() {
-                let name = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(candidate)
-                    .to_string();
-                let sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                recent_files.push(RecentBinary {
-                    path: candidate.to_string(),
-                    name,
-                    summary: format_bytes(sz),
-                });
-            }
-        }
+        let initial_theme = launch.theme.unwrap_or(ThemeId::Carbon);
+        theme::set_active_theme(initial_theme);
 
         let state = WorkspaceState {
             analysis: None,
             annotations: ProjectAnnotations::default(),
             project_path: None,
             dirty_project: false,
+            theme: initial_theme,
+            active_menu: ActiveMenu::None,
+            show_sidebar: true,
+            show_inspector: true,
+            show_bottom: false,
+            show_nav_band: true,
+            show_bytes_in_disasm: true,
+            show_stack_delta: false,
+            sync_views: true,
+            demangle_names: true,
+            sidebar_width: 272.0,
+            inspector_width: 280.0,
+            drawer_height: 200.0,
+            split_ratio: 0.50,
+            drag_splitter: DragSplitter::None,
+            drag_origin_px: 0.0,
+            drag_initial_val: 0.0,
             is_analyzing: false,
             progress: None,
-            bg_rx: None,
+            bg_rxs: Vec::new(),
             status_banner: None,
             export_progress: None,
+            export_by_va: FxHashMap::default(),
+            plt_by_va: FxHashMap::default(),
+            plt_by_name: FxHashMap::default(),
             view_mode: ViewMode::Overview,
             current_va: 0,
             selected_func_va: None,
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
-            show_sidebar: true,
-            show_inspector: true,
-            show_bottom: false,
-            show_bytes_in_disasm: true,
+            synced_vas: FxHashSet::default(),
+            selected_token: None,
+            nav_band_min_va: 0,
+            nav_band_max_va: 0,
+            nav_band_buckets: Vec::new(),
+            nav_band_hover: None,
             sidebar_tab: SidebarTab::Functions,
             sort_field: SortField::Va,
             sort_asc: true,
-            sidebar_filter: TextInputState::new("Filter name, VA, string...", true, cx.focus_handle()),
+            sidebar_filter: TextInputState::new("Filter symbol, VA, string...", true, cx.focus_handle()),
             filtered_func_indices: Vec::new(),
             filtered_export_indices: Vec::new(),
             filtered_import_indices: Vec::new(),
             filtered_string_indices: Vec::new(),
+            filtered_name_entries: Vec::new(),
             sidebar_scroll: UniformListScrollHandle::default(),
             disasm_rows: Vec::new(),
             disasm_scroll: UniformListScrollHandle::default(),
@@ -94,6 +114,12 @@ impl VoidWorkspace {
             active_decompiled: None,
             decompile_scroll: UniformListScrollHandle::default(),
             highlighted_decompile_line: None,
+            custom_prototypes: FxHashMap::default(),
+            local_types: default_local_types(),
+            selected_type_index: 0,
+            types_filter: TextInputState::new("Filter types & fields...", true, cx.focus_handle()),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             graph_layout: None,
             graph_pan_x: 20.0,
             graph_pan_y: 20.0,
@@ -104,18 +130,31 @@ impl VoidWorkspace {
             hex_scroll: UniformListScrollHandle::default(),
             hex_selected_offset: None,
             bottom_tab: BottomTab::AobSearch,
-            aob_input: TextInputState::new("AOB pattern e.g. FD 7B ?? A9", true, cx.focus_handle()),
+            search_mode: SearchMode::Aob,
+            aob_input: TextInputState::new("FD 7B ?? A9 | text | 0x40 | bl*", true, cx.focus_handle()),
             aob_matches: Vec::new(),
+            search_results: Vec::new(),
             aob_scanning: false,
             bottom_scroll: UniformListScrollHandle::default(),
+            console_input: TextInputState::new("help | goto 0x... | sig | info | patch ...", true, cx.focus_handle()),
+            console_lines: vec![ConsoleLine {
+                is_cmd: false,
+                is_err: false,
+                text: "Void-Reverse Console ready. Type `help` for commands.".to_string(),
+            }],
             modal: ActiveModal::None,
             modal_input: TextInputState::new("", true, cx.focus_handle()),
-            recent_files,
+            modal_selected_idx: 0,
+            sigmaker_pattern: String::new(),
+            sigmaker_matches: 0,
+            recent_files: Vec::new(),
             root_focus: cx.focus_handle(),
             pending_launch: Some(launch.clone()),
         };
 
         let mut ws = Self { state };
+        ws.state.sync_local_types_from_db();
+
         if let Some(v) = launch.view {
             ws.state.view_mode = v;
         }
@@ -126,7 +165,9 @@ impl VoidWorkspace {
             ws.state.show_bottom = true;
             ws.state.bottom_tab = d;
         }
-        if let Some(m) = launch.modal {
+        if let Some(m) = launch.modal
+            && launch.binary_path.is_none()
+        {
             ws.state.modal = m;
         }
         if let Some(path) = launch.binary_path {
@@ -135,15 +176,52 @@ impl VoidWorkspace {
         ws
     }
 
+    pub fn set_theme(&mut self, id: ThemeId, cx: &mut Context<Self>) {
+        self.state.theme = id;
+        theme::set_active_theme(id);
+        self.set_status(format!("Theme: {}", id.label()), false, cx);
+    }
+
     pub fn set_status(&mut self, msg: impl Into<String>, is_err: bool, cx: &mut Context<Self>) {
         self.state.status_banner = Some((msg.into(), is_err));
         cx.notify();
     }
 
+    #[allow(dead_code)]
+    pub fn select_token(&mut self, token: Option<String>, cx: &mut Context<Self>) {
+        self.state.selected_token = token;
+        cx.notify();
+    }
+
+    pub fn show_error_report(
+        &mut self,
+        title: impl Into<String>,
+        cause: impl Into<String>,
+        details: impl Into<String>,
+        log_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let title = title.into();
+        let cause = cause.into();
+        let details = details.into();
+        let final_log = log_path.or_else(|| write_crash_log(&title, &cause, &details));
+        self.state.status_banner = Some((format!("{title}: {cause}"), true));
+        self.state.modal = ActiveModal::ErrorReport {
+            title,
+            cause,
+            details,
+            log_path: final_log,
+        };
+        cx.notify();
+    }
+
     pub fn open_binary_dialog(&mut self, cx: &mut Context<Self>) {
         let picked = rfd::FileDialog::new()
-            .set_title("Open Binary (ELF / PE / Mach-O)")
-            .add_filter("Binaries", &["so", "exe", "dll", "sys", "dylib", "bin", "o"])
+            .set_title("Open Binary (ELF / PE / Mach-O / Raw)")
+            .add_filter(
+                "Binaries",
+                &["so", "exe", "dll", "sys", "dylib", "bin", "o", "elf"],
+            )
             .add_filter("All Files", &["*"])
             .pick_file();
         if let Some(path) = picked {
@@ -155,6 +233,78 @@ impl VoidWorkspace {
         if self.state.is_analyzing {
             return;
         }
+
+        // Guard against opening decompiled .so.c / .c / .h / text source files as raw executables
+        let lower = path.to_ascii_lowercase();
+        let p = Path::new(&path);
+        let file_name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&path)
+            .to_string();
+
+        if lower.ends_with(".h") || lower.ends_with(".hpp") {
+            let meta_len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            if meta_len > 0 && meta_len <= 2 * 1024 * 1024
+                && let Ok(src) = std::fs::read_to_string(p)
+            {
+                match self.state.annotations.types_db.parse_and_add_c_decl(&src) {
+                    Ok(names) if !names.is_empty() => {
+                        self.state.sync_local_types_from_db();
+                        self.state.view_mode = ViewMode::Types;
+                        self.state.dirty_project = true;
+                        self.set_status(
+                            format!("Imported {} type(s) from {file_name}", names.len()),
+                            false,
+                            cx,
+                        );
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            self.show_error_report(
+                "Unsupported File Type (C Header)",
+                format!(
+                    "`{file_name}` is a C/C++ header file, not an executable binary (ELF/PE/Mach-O)."
+                ),
+                format!(
+                    "File: {path}\nSize: {meta_len} bytes\n\n\
+                     Tip: Use Types -> Add Struct to import small C struct definitions, or open the compiled .so/.exe/.dll binary."
+                ),
+                None,
+                cx,
+            );
+            return;
+        }
+
+        if lower.ends_with(".so.c")
+            || lower.ends_with(".c")
+            || lower.ends_with(".cpp")
+            || lower.ends_with(".cc")
+            || lower.ends_with(".txt")
+            || lower.ends_with(".md")
+            || lower.ends_with(".json")
+            || lower.ends_with(".idc")
+            || lower.ends_with(".py")
+        {
+            let sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            self.show_error_report(
+                "Cannot Open Source/Text File as Binary",
+                format!(
+                    "`{file_name}` is a source/text file, not a compiled executable binary (ELF, PE, or Mach-O)."
+                ),
+                format!(
+                    "File: {path}\nSize: {sz} bytes\n\n\
+                     Cause: Opening exported `.so.c` or text files directly as raw machine code is blocked to prevent invalid disassembly and crashes.\n\
+                     Action: Open the original `.so`, `.exe`, `.dll`, or `.dylib` binary instead."
+                ),
+                None,
+                cx,
+            );
+            return;
+        }
+
         self.state.is_analyzing = true;
         self.state.progress = Some(AnalysisProgress {
             stage: AnalysisStage::Loading,
@@ -168,33 +318,72 @@ impl VoidWorkspace {
         self.state.decompile_cache.clear();
         self.state.active_decompiled = None;
         self.state.aob_matches.clear();
+        self.state.search_results.clear();
+        self.state.synced_vas.clear();
+        self.state.selected_token = None;
 
         let (tx, rx) = crossbeam_channel::unbounded::<BgEvent>();
-        self.state.bg_rx = Some(rx);
+        self.push_bg_receiver(rx, cx);
 
         let path_clone = path.clone();
-        std::thread::spawn(move || {
-            let (ptx, prx) = crossbeam_channel::unbounded::<AnalysisProgress>();
-            let tx_prog = tx.clone();
-            let forwarder = std::thread::spawn(move || {
-                while let Ok(p) = prx.recv() {
-                    let _ = tx_prog.send(BgEvent::AnalysisProgress(p));
-                }
+        if let Err(e) = spawn_guarded_thread("void-analyzer", move || {
+            let guarded = run_guarded("load_and_analyze", || {
+                let (ptx, prx) = crossbeam_channel::unbounded::<AnalysisProgress>();
+                let tx_prog = tx.clone();
+                let forwarder = std::thread::spawn(move || {
+                    while let Ok(p) = prx.recv() {
+                        let _ = tx_prog.send(BgEvent::AnalysisProgress(p));
+                    }
+                });
+
+                let res = load_binary(Path::new(&path_clone))
+                    .map(Arc::new)
+                    .and_then(|img| analyze_binary(img, Some(&ptx)).map(Arc::new));
+                drop(ptx);
+                let _ = forwarder.join();
+                res
             });
 
-            let res = load_binary(Path::new(&path_clone))
-                .map(Arc::new)
-                .and_then(|img| analyze_binary(img, Some(&ptx)).map(Arc::new));
-            drop(ptx);
-            let _ = forwarder.join();
+            match guarded {
+                Ok(res) => {
+                    let _ = tx.send(BgEvent::AnalysisFinished(
+                        res.map_err(|e| format!("{e:#}")),
+                    ));
+                }
+                Err(panic_info) => {
+                    let _ = tx.send(BgEvent::WorkerPanic {
+                        task: format!("Binary Analysis ({path_clone})"),
+                        cause: panic_info.cause,
+                        details: format!(
+                            "Location: {}\n\n{}",
+                            panic_info.location, panic_info.backtrace
+                        ),
+                        log_path: panic_info.log_path,
+                    });
+                }
+            }
+        }) {
+            self.state.is_analyzing = false;
+            self.state.progress = None;
+            self.show_error_report(
+                "Thread Spawn Failed",
+                format!("Failed to launch analyzer thread: {e}"),
+                format!("Target file: {path}"),
+                None,
+                cx,
+            );
+            return;
+        }
 
-            let _ = tx.send(BgEvent::AnalysisFinished(
-                res.map_err(|e| format!("{e:#}")),
-            ));
-        });
-
-        self.spawn_bg_poller(cx);
         cx.notify();
+    }
+
+    fn push_bg_receiver(&mut self, rx: crossbeam_channel::Receiver<BgEvent>, cx: &mut Context<Self>) {
+        let needs_poller = self.state.bg_rxs.is_empty();
+        self.state.bg_rxs.push(rx);
+        if needs_poller {
+            self.spawn_bg_poller(cx);
+        }
     }
 
     fn spawn_bg_poller(&self, cx: &mut Context<Self>) {
@@ -216,51 +405,90 @@ impl VoidWorkspace {
     }
 
     fn poll_bg_events(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(rx) = self.state.bg_rx.clone() else {
+        if self.state.bg_rxs.is_empty() {
             return false;
-        };
+        }
 
         let mut changed = false;
-        let mut finished = false;
+        let mut events = Vec::new();
+        let mut alive = Vec::with_capacity(self.state.bg_rxs.len());
 
-        loop {
-            match rx.try_recv() {
-                Ok(BgEvent::AnalysisProgress(p)) => {
-                    self.state.progress = Some(p);
-                    changed = true;
+        for rx in self.state.bg_rxs.drain(..) {
+            let mut keep = true;
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => {
+                        let is_terminal = matches!(
+                            ev,
+                            BgEvent::AnalysisFinished(_)
+                                | BgEvent::AobFinished(_)
+                                | BgEvent::ExportFinished(_)
+                                | BgEvent::WorkerPanic { .. }
+                        );
+                        events.push(ev);
+                        if is_terminal {
+                            keep = false;
+                            break;
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        keep = false;
+                        break;
+                    }
                 }
-                Ok(BgEvent::AnalysisFinished(res)) => {
+            }
+            if keep {
+                alive.push(rx);
+            }
+        }
+        self.state.bg_rxs = alive;
+
+        for ev in events {
+            changed = true;
+            match ev {
+                BgEvent::AnalysisProgress(p) => {
+                    self.state.progress = Some(p);
+                }
+                BgEvent::AnalysisFinished(res) => {
                     self.state.is_analyzing = false;
                     self.state.progress = None;
-                    self.state.bg_rx = None;
-                    changed = true;
                     match res {
                         Ok(analysis) => self.on_analysis_ready(analysis, cx),
-                        Err(err) => self.set_status(format!("Analysis failed: {err}"), true, cx),
+                        Err(err) => self.show_error_report(
+                            "Binary Load / Analysis Error",
+                            err.clone(),
+                            format!("Background loader/analyzer returned an error:\n{err}"),
+                            None,
+                            cx,
+                        ),
                     }
-                    // If on_analysis_ready started a follow-up task (e.g. CLI --aob), keep polling!
-                    finished = self.state.bg_rx.is_none();
-                    break;
                 }
-                Ok(BgEvent::AobFinished(res)) => {
+                BgEvent::AobFinished(res) => {
                     self.state.aob_scanning = false;
-                    finished = true;
-                    changed = true;
                     match res {
                         Ok(matches) => {
                             let cnt = matches.len();
                             self.state.aob_matches = matches;
+                            self.state.search_mode = SearchMode::Aob;
                             self.state.show_bottom = true;
                             self.state.bottom_tab = BottomTab::AobSearch;
                             self.set_status(format!("AOB scan: {cnt} matches"), false, cx);
                         }
-                        Err(e) => self.set_status(format!("AOB error: {e}"), true, cx),
+                        Err(e) => self.show_error_report(
+                            "AOB Pattern Scan Error",
+                            e.clone(),
+                            format!("AOB search failed:\n{e}"),
+                            None,
+                            cx,
+                        ),
                     }
                 }
-                Ok(BgEvent::ExportFinished(res)) => {
+                BgEvent::ExportProgress(pct, msg) => {
+                    self.state.export_progress = Some((pct, msg));
+                }
+                BgEvent::ExportFinished(res) => {
                     self.state.export_progress = None;
-                    finished = true;
-                    changed = true;
                     match res {
                         Ok((out, funcs, ms)) => {
                             self.set_status(
@@ -269,24 +497,40 @@ impl VoidWorkspace {
                                 cx,
                             );
                         }
-                        Err(e) => self.set_status(format!("Export failed: {e}"), true, cx),
+                        Err(e) => self.show_error_report(
+                            "C Export Failed",
+                            e.clone(),
+                            format!("Full Pseudo-C export encountered an error:\n{e}"),
+                            None,
+                            cx,
+                        ),
                     }
                 }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    finished = true;
-                    break;
+                BgEvent::WorkerPanic {
+                    task,
+                    cause,
+                    details,
+                    log_path,
+                } => {
+                    self.state.is_analyzing = false;
+                    self.state.progress = None;
+                    self.state.aob_scanning = false;
+                    self.state.export_progress = None;
+                    self.show_error_report(
+                        format!("Recovered Crash in {task}"),
+                        cause,
+                        details,
+                        log_path,
+                        cx,
+                    );
                 }
             }
         }
 
-        if finished {
-            self.state.bg_rx = None;
-        }
         if changed {
             cx.notify();
         }
-        !finished
+        !self.state.bg_rxs.is_empty()
     }
 
     fn on_analysis_ready(&mut self, analysis: Arc<AnalysisResult>, cx: &mut Context<Self>) {
@@ -296,19 +540,46 @@ impl VoidWorkspace {
             ..Default::default()
         };
 
-        // Auto-load sidecar .voidproj if present
-        let sidecar = PathBuf::from(format!("{bin_path}.voidproj"));
-        if sidecar.exists()
-            && let Ok(proj) = load_project(&sidecar)
+        // Auto-load sidecar .vrev or .voidproj if present
+        let vrev_sidecar = PathBuf::from(format!("{bin_path}.vrev"));
+        let legacy_sidecar = PathBuf::from(format!("{bin_path}.voidproj"));
+        let sidecar = if vrev_sidecar.exists() {
+            Some(vrev_sidecar)
+        } else if legacy_sidecar.exists() {
+            Some(legacy_sidecar)
+        } else {
+            None
+        };
+        if let Some(sc) = sidecar
+            && let Ok(proj) = load_project(&sc)
         {
             self.state.annotations = proj;
-            self.state.project_path = Some(sidecar.to_string_lossy().into_owned());
+            self.state.project_path = Some(sc.to_string_lossy().into_owned());
+        }
+        self.state.sync_local_types_from_db();
+
+        // Record in recent binaries (deduplicated)
+        if !self.state.recent_files.iter().any(|r| r.path == bin_path) {
+            self.state.recent_files.insert(
+                0,
+                crate::ui::state::RecentBinary {
+                    path: bin_path.clone(),
+                    name: analysis.image.file_name.clone(),
+                    summary: format!(
+                        "{} · {}",
+                        analysis.image.format.display_name(),
+                        analysis.image.arch.display_name()
+                    ),
+                },
+            );
+            self.state.recent_files.truncate(8);
         }
 
         let initial_va = analysis
             .functions
             .iter()
-            .find(|f| f.is_export)
+            .find(|f| f.is_export && f.size >= 16)
+            .or_else(|| analysis.functions.iter().find(|f| f.is_export))
             .or_else(|| analysis.function_at(analysis.image.entry_point))
             .or_else(|| analysis.functions.first())
             .map(|f| f.va)
@@ -319,6 +590,8 @@ impl VoidWorkspace {
         let ms = analysis.analysis_time_ms;
 
         self.state.analysis = Some(analysis);
+        self.state.rebuild_symbol_caches();
+        self.state.rebuild_nav_band();
         self.state.nav_back.clear();
         self.state.nav_forward.clear();
         self.state.selected_func_va = None;
@@ -348,8 +621,41 @@ impl VoidWorkspace {
                 self.state.show_bottom = true;
                 self.state.bottom_tab = d;
             }
+            if let Some(th) = p.theme {
+                self.state.theme = th;
+                theme::set_active_theme(th);
+            }
             if let Some(m) = p.modal {
-                self.state.modal = m;
+                let resolved_modal = match m {
+                    ActiveModal::Xrefs(0) => ActiveModal::Xrefs(self.state.current_va),
+                    ActiveModal::Rename(0) => {
+                        ActiveModal::Rename(self.state.selected_func_va.unwrap_or(self.state.current_va))
+                    }
+                    ActiveModal::Retype(0) => {
+                        ActiveModal::Retype(self.state.selected_func_va.unwrap_or(self.state.current_va))
+                    }
+                    ActiveModal::PatchBytes(0) => ActiveModal::PatchBytes(self.state.current_va),
+                    ActiveModal::SigMaker(0) => {
+                        self.compute_sigmaker(self.state.current_va);
+                        ActiveModal::SigMaker(self.state.current_va)
+                    }
+                    other => other,
+                };
+                self.state.modal_input.placeholder = match &resolved_modal {
+                    ActiveModal::CommandPalette => "Filter commands (e.g. export, graph, theme, sig)...",
+                    ActiveModal::GoTo => "0x1c8ac0, off:0x200, or symbol name...",
+                    ActiveModal::Xrefs(_) => "Filter xrefs by VA, function, or kind...",
+                    ActiveModal::Rename(_) => "Enter new identifier...",
+                    ActiveModal::Comment(_) => "Enter inline comment...",
+                    ActiveModal::Retype(_) => "int64_t func_name(void* ctx, int flags)",
+                    ActiveModal::AddStruct => "struct Name { uint32_t field; };",
+                    ActiveModal::AobScan => "FD 7B ?? A9 ?? ?? ?? 91",
+                    ActiveModal::TextSearch => "Enter text or string substring...",
+                    ActiveModal::PatchBytes(_) => "Space-separated hex bytes (e.g. 90 90 90)...",
+                    _ => "",
+                }
+                .to_string();
+                self.state.modal = resolved_modal;
             }
             if let Some(pat) = p.aob {
                 self.state.aob_input.set_value(pat.clone());
@@ -370,6 +676,8 @@ impl VoidWorkspace {
             self.state.nav_forward.clear();
         }
         self.state.current_va = va;
+        self.state.synced_vas.clear();
+        self.state.synced_vas.insert(va);
 
         let Some(analysis) = self.state.analysis.clone() else {
             return;
@@ -390,8 +698,8 @@ impl VoidWorkspace {
                 self.ensure_decompiled(fva);
                 if let Some(cfg) = analysis.cfgs.get(&fva) {
                     let gl = compute_graph_layout(cfg);
-                    let fit = (880.0 / gl.total_width)
-                        .min(620.0 / gl.total_height)
+                    let fit = (880.0 / gl.total_width.max(1.0))
+                        .min(620.0 / gl.total_height.max(1.0))
                         .clamp(0.45, 1.0);
                     self.state.graph_pan_x = center_graph_pan_x(&gl, fit, 880.0);
                     self.state.graph_pan_y = 20.0;
@@ -410,52 +718,107 @@ impl VoidWorkspace {
                     .disasm_scroll
                     .scroll_to_item(row_idx, ScrollStrategy::Center);
             }
-            if let Some(df) = &self.state.active_decompiled
-                && let Some(&line_idx) = df.va_to_line.get(&va)
-            {
-                self.state.highlighted_decompile_line = Some(line_idx);
-                self.state
-                    .decompile_scroll
-                    .scroll_to_item(line_idx, ScrollStrategy::Center);
+            if self.state.sync_views {
+                self.sync_decompile_highlight_for_va(va);
             }
-        } else {
-            // Data / string VA: jump to Hex if currently in Graph, otherwise keep current view
-            if matches!(self.state.view_mode, ViewMode::Graph) {
-                self.state.view_mode = ViewMode::Hex;
-            }
+        } else if matches!(self.state.view_mode, ViewMode::Graph) {
+            self.state.view_mode = ViewMode::Hex;
         }
         cx.notify();
     }
 
+    /// Resolves the 0-based `DecompiledFunction::lines` index for `va` cleanly
+    /// (guarding against both 0-based and legacy 1-based `va_to_line` indices!).
+    fn resolve_decompile_line_idx(&self, va: u64) -> Option<usize> {
+        let df = self.state.active_decompiled.as_ref()?;
+        if let Some(&raw_idx) = df.va_to_line.get(&va) {
+            if df
+                .lines
+                .get(raw_idx)
+                .is_some_and(|l| l.source_va == Some(va))
+            {
+                return Some(raw_idx);
+            }
+            if raw_idx > 0
+                && df
+                    .lines
+                    .get(raw_idx - 1)
+                    .is_some_and(|l| l.source_va == Some(va))
+            {
+                return Some(raw_idx - 1);
+            }
+            if raw_idx < df.lines.len() {
+                return Some(raw_idx);
+            }
+        }
+        df.lines.iter().position(|l| l.source_va == Some(va))
+    }
+
+    fn sync_decompile_highlight_for_va(&mut self, va: u64) {
+        if let Some(line_idx) = self.resolve_decompile_line_idx(va) {
+            self.state.highlighted_decompile_line = Some(line_idx);
+            if let Some(df) = &self.state.active_decompiled {
+                let vas = df.vas_for_line(line_idx);
+                if !vas.is_empty() {
+                    self.state.synced_vas.clear();
+                    for &sva in vas {
+                        self.state.synced_vas.insert(sva);
+                    }
+                }
+            }
+            self.state
+                .decompile_scroll
+                .scroll_to_item(line_idx, ScrollStrategy::Center);
+        }
+    }
+
     pub fn select_disasm_va(&mut self, va: u64, cx: &mut Context<Self>) {
         self.state.current_va = va;
+        self.state.synced_vas.clear();
+        self.state.synced_vas.insert(va);
         if let Some(analysis) = &self.state.analysis
             && let Some(off) = analysis.image.va_to_offset(va)
         {
             self.state.hex_selected_offset = Some(off);
         }
-        if let Some(df) = &self.state.active_decompiled
-            && let Some(&line_idx) = df.va_to_line.get(&va)
-        {
-            self.state.highlighted_decompile_line = Some(line_idx);
-            self.state
-                .decompile_scroll
-                .scroll_to_item(line_idx, ScrollStrategy::Center);
+        if self.state.sync_views {
+            self.sync_decompile_highlight_for_va(va);
         }
         cx.notify();
     }
 
     pub fn sync_disasm_to_va(&mut self, va: u64, cx: &mut Context<Self>) {
         self.state.current_va = va;
-        if let Some(row_idx) = self.state.disasm_rows.iter().position(|r| match r {
-            DisasmRow::Insn { va: rva, .. } => *rva == va,
-            _ => false,
-        }) {
+        self.state.synced_vas.clear();
+        self.state.synced_vas.insert(va);
+        if let Some(df) = &self.state.active_decompiled
+            && let Some(line_idx) = self.state.highlighted_decompile_line
+        {
+            for &sva in df.vas_for_line(line_idx) {
+                self.state.synced_vas.insert(sva);
+            }
+        }
+        if let Some(analysis) = &self.state.analysis
+            && let Some(off) = analysis.image.va_to_offset(va)
+        {
+            self.state.hex_selected_offset = Some(off);
+        }
+        if self.state.sync_views
+            && let Some(row_idx) = self.state.disasm_rows.iter().position(|r| match r {
+                DisasmRow::Insn { va: rva, .. } => *rva == va,
+                _ => false,
+            })
+        {
             self.state
                 .disasm_scroll
                 .scroll_to_item(row_idx, ScrollStrategy::Center);
         }
         cx.notify();
+    }
+
+    pub fn refresh_active_decompile(&mut self, func_va: u64) {
+        self.state.decompile_cache.remove(&func_va);
+        self.ensure_decompiled(func_va);
     }
 
     fn ensure_decompiled(&mut self, func_va: u64) {
@@ -468,6 +831,184 @@ impl VoidWorkspace {
             self.state.decompile_cache.insert(func_va, df.clone());
             self.state.active_decompiled = Some(df);
         }
+    }
+
+    /// Re-analyzes affected functions (disasm + CFG) using live patched bytes so
+    /// Disasm, CFG, Decompile, and Hex stay 100% consistent after patch or revert.
+    fn reapply_live_patches_for_va(&mut self, va: u64) {
+        let Some(analysis_arc) = self.state.analysis.as_ref() else {
+            return;
+        };
+        let mut analysis = (**analysis_arc).clone();
+        if let Ok(orig) = load_binary(Path::new(&analysis.image.path)) {
+            analysis.image = Arc::new(orig);
+        }
+        if let Ok(touched) = reanalyze_after_patches(&mut analysis, &self.state.annotations.patches)
+        {
+            for fva in touched {
+                self.state.decompile_cache.remove(&fva);
+            }
+        }
+        if let Some(f) = analysis.function_at(va) {
+            self.state.decompile_cache.remove(&f.va);
+        }
+        let refreshed = Arc::new(analysis);
+        self.state.analysis = Some(refreshed.clone());
+
+        if let Some(fva) = self.state.selected_func_va {
+            self.state.build_disasm_rows_for_func(fva);
+            self.ensure_decompiled(fva);
+            if let Some(cfg) = refreshed.cfgs.get(&fva) {
+                let gl = compute_graph_layout(cfg);
+                let fit = (880.0 / gl.total_width.max(1.0))
+                    .min(620.0 / gl.total_height.max(1.0))
+                    .clamp(0.45, 1.0);
+                self.state.graph_pan_x = center_graph_pan_x(&gl, fit, 880.0);
+                self.state.graph_pan_y = 20.0;
+                self.state.graph_zoom = fit;
+                self.state.graph_layout = Some(gl);
+            }
+        }
+    }
+
+    pub fn revert_patch(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.state.annotations.patches.len() {
+            let patch = self.state.annotations.patches.remove(idx);
+            let va = patch.va;
+            self.state.undo_stack.push(UndoAction::PatchRemoved {
+                index: idx,
+                patch,
+            });
+            self.state.redo_stack.clear();
+            self.state.dirty_project = true;
+            self.reapply_live_patches_for_va(va);
+            self.set_status(format!("Reverted patch @ 0x{va:08x}"), false, cx);
+        }
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        let Some(action) = self.state.undo_stack.pop() else {
+            self.set_status("Nothing to undo", false, cx);
+            return;
+        };
+        match action.clone() {
+            UndoAction::Rename { va, prev, .. } => {
+                if let Some(p) = prev {
+                    self.state.annotations.renames.insert(va, p);
+                } else {
+                    self.state.annotations.renames.remove(&va);
+                }
+                self.state.decompile_cache.remove(&va);
+                self.state.recompute_sidebar_filter();
+                if let Some(fva) = self.state.selected_func_va {
+                    self.state.build_disasm_rows_for_func(fva);
+                    self.ensure_decompiled(fva);
+                }
+            }
+            UndoAction::Comment { va, prev, .. } => {
+                if let Some(p) = prev {
+                    self.state.annotations.comments.insert(va, p);
+                } else {
+                    self.state.annotations.comments.remove(&va);
+                }
+                if let Some(fva) = self.state.selected_func_va {
+                    self.refresh_active_decompile(fva);
+                }
+            }
+            UndoAction::Prototype { va, prev, .. } => {
+                if let Some(p) = prev {
+                    self.state.annotations.func_prototypes.insert(va, p.clone());
+                    self.state.custom_prototypes.insert(va, p);
+                } else {
+                    self.state.annotations.func_prototypes.remove(&va);
+                    self.state.custom_prototypes.remove(&va);
+                }
+                self.refresh_active_decompile(va);
+            }
+            UndoAction::PatchAdded { patch } => {
+                if let Some(pos) = self
+                    .state
+                    .annotations
+                    .patches
+                    .iter()
+                    .rposition(|p| p == &patch)
+                {
+                    self.state.annotations.patches.remove(pos);
+                    self.reapply_live_patches_for_va(patch.va);
+                }
+            }
+            UndoAction::PatchRemoved { index, patch } => {
+                let va = patch.va;
+                let ins = index.min(self.state.annotations.patches.len());
+                self.state.annotations.patches.insert(ins, patch);
+                self.reapply_live_patches_for_va(va);
+            }
+        }
+        self.state.redo_stack.push(action);
+        self.state.dirty_project = true;
+        self.set_status("Undid last action", false, cx);
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        let Some(action) = self.state.redo_stack.pop() else {
+            self.set_status("Nothing to redo", false, cx);
+            return;
+        };
+        match action.clone() {
+            UndoAction::Rename { va, next, .. } => {
+                if let Some(n) = next {
+                    self.state.annotations.renames.insert(va, n);
+                } else {
+                    self.state.annotations.renames.remove(&va);
+                }
+                self.state.decompile_cache.remove(&va);
+                self.state.recompute_sidebar_filter();
+                if let Some(fva) = self.state.selected_func_va {
+                    self.state.build_disasm_rows_for_func(fva);
+                    self.ensure_decompiled(fva);
+                }
+            }
+            UndoAction::Comment { va, next, .. } => {
+                if let Some(n) = next {
+                    self.state.annotations.comments.insert(va, n);
+                } else {
+                    self.state.annotations.comments.remove(&va);
+                }
+                if let Some(fva) = self.state.selected_func_va {
+                    self.refresh_active_decompile(fva);
+                }
+            }
+            UndoAction::Prototype { va, next, .. } => {
+                if let Some(n) = next {
+                    self.state.annotations.func_prototypes.insert(va, n.clone());
+                    self.state.custom_prototypes.insert(va, n);
+                } else {
+                    self.state.annotations.func_prototypes.remove(&va);
+                    self.state.custom_prototypes.remove(&va);
+                }
+                self.refresh_active_decompile(va);
+            }
+            UndoAction::PatchAdded { patch } => {
+                let va = patch.va;
+                self.state.annotations.patches.push(patch);
+                self.reapply_live_patches_for_va(va);
+            }
+            UndoAction::PatchRemoved { patch, .. } => {
+                if let Some(pos) = self
+                    .state
+                    .annotations
+                    .patches
+                    .iter()
+                    .rposition(|p| p == &patch)
+                {
+                    self.state.annotations.patches.remove(pos);
+                    self.reapply_live_patches_for_va(patch.va);
+                }
+            }
+        }
+        self.state.undo_stack.push(action);
+        self.state.dirty_project = true;
+        self.set_status("Redid action", false, cx);
     }
 
     pub fn nav_back(&mut self, cx: &mut Context<Self>) {
@@ -505,6 +1046,88 @@ impl VoidWorkspace {
         cx.notify();
     }
 
+    pub fn run_drawer_search(&mut self, query: String, cx: &mut Context<Self>) {
+        let Some(analysis) = self.state.analysis.clone() else {
+            self.set_status("Load a binary first", true, cx);
+            return;
+        };
+        let mode = self.state.search_mode;
+        match mode {
+            SearchMode::Aob => self.start_aob_scan(query, cx),
+            SearchMode::Text => {
+                let hits = search_text(&analysis.image, Some(&analysis), &query, false, 1500);
+                self.state.search_results = hits
+                    .into_iter()
+                    .map(|m| SearchResultRow {
+                        va: m.va,
+                        section: m.section,
+                        func_name: m
+                            .function_va
+                            .and_then(|fv| self.state.resolve_name_at_va(fv))
+                            .unwrap_or_else(|| "-".to_string()),
+                        preview: m.preview,
+                        tag: "TXT",
+                    })
+                    .collect();
+                let n = self.state.search_results.len();
+                self.state.show_bottom = true;
+                self.state.bottom_tab = BottomTab::AobSearch;
+                self.set_status(format!("Text search: {n} matches"), false, cx);
+            }
+            SearchMode::Immediate => {
+                let q = query.trim();
+                let parsed = if let Some(h) = q.strip_prefix("0x").or_else(|| q.strip_prefix("0X"))
+                {
+                    i64::from_str_radix(h, 16).ok()
+                } else {
+                    q.parse::<i64>().ok()
+                };
+                if let Some(val) = parsed {
+                    let hits = search_immediate(&analysis, val, 1500);
+                    self.state.search_results = hits
+                        .into_iter()
+                        .map(|m| SearchResultRow {
+                            va: m.va,
+                            section: m.section,
+                            func_name: m
+                                .function_va
+                                .and_then(|fv| self.state.resolve_name_at_va(fv))
+                                .unwrap_or_else(|| "-".to_string()),
+                            preview: m.preview,
+                            tag: "IMM",
+                        })
+                        .collect();
+                    let n = self.state.search_results.len();
+                    self.state.show_bottom = true;
+                    self.state.bottom_tab = BottomTab::AobSearch;
+                    self.set_status(format!("Immediate search: {n} matches"), false, cx);
+                } else {
+                    self.set_status("Invalid immediate integer (use decimal or 0xHEX)", true, cx);
+                }
+            }
+            SearchMode::Instruction => {
+                let hits = search_instructions(&analysis, &query, 1500);
+                self.state.search_results = hits
+                    .into_iter()
+                    .map(|m| SearchResultRow {
+                        va: m.va,
+                        section: m.section,
+                        func_name: m
+                            .function_va
+                            .and_then(|fv| self.state.resolve_name_at_va(fv))
+                            .unwrap_or_else(|| "-".to_string()),
+                        preview: m.preview,
+                        tag: "INS",
+                    })
+                    .collect();
+                let n = self.state.search_results.len();
+                self.state.show_bottom = true;
+                self.state.bottom_tab = BottomTab::AobSearch;
+                self.set_status(format!("Instruction search: {n} matches"), false, cx);
+            }
+        }
+    }
+
     pub fn start_aob_scan(&mut self, pattern: String, cx: &mut Context<Self>) {
         let Some(analysis) = self.state.analysis.clone() else {
             self.set_status("Load a binary first", true, cx);
@@ -515,13 +1138,184 @@ impl VoidWorkspace {
         }
         self.state.aob_scanning = true;
         let (tx, rx) = crossbeam_channel::unbounded::<BgEvent>();
-        self.state.bg_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = scan_aob(&analysis.image, Some(&analysis), &pattern)
-                .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(BgEvent::AobFinished(res));
+        self.push_bg_receiver(rx, cx);
+        if let Err(e) = spawn_guarded_thread("void-aob-scan", move || {
+            match run_guarded("aob_scan", || scan_aob(&analysis.image, Some(&analysis), &pattern)) {
+                Ok(res) => {
+                    let _ = tx.send(BgEvent::AobFinished(res.map_err(|e| format!("{e:#}"))));
+                }
+                Err(panic_info) => {
+                    let _ = tx.send(BgEvent::WorkerPanic {
+                        task: "AOB Pattern Scan".to_string(),
+                        cause: panic_info.cause,
+                        details: format!(
+                            "Location: {}\n\n{}",
+                            panic_info.location, panic_info.backtrace
+                        ),
+                        log_path: panic_info.log_path,
+                    });
+                }
+            }
+        }) {
+            self.state.aob_scanning = false;
+            self.show_error_report(
+                "AOB Thread Spawn Failed",
+                format!("{e}"),
+                "Unable to spawn AOB scan thread.".to_string(),
+                None,
+                cx,
+            );
+            return;
+        }
+        cx.notify();
+    }
+
+    pub fn compute_sigmaker(&mut self, va: u64) {
+        let Some(analysis) = &self.state.analysis else {
+            self.state.sigmaker_pattern.clear();
+            self.state.sigmaker_matches = 0;
+            return;
+        };
+        match generate_signature(&analysis.image, analysis, va, 32) {
+            Ok(sig) => {
+                self.state.sigmaker_pattern = sig.pattern;
+                self.state.sigmaker_matches = sig.match_count;
+            }
+            Err(_) => {
+                self.state.sigmaker_pattern.clear();
+                self.state.sigmaker_matches = 0;
+            }
+        }
+    }
+
+    pub fn open_sigmaker(&mut self, va: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.compute_sigmaker(va);
+        self.open_modal(ActiveModal::SigMaker(va), window, cx);
+    }
+
+    fn push_console_reply(&mut self, text: impl Into<String>, is_err: bool) {
+        self.state.console_lines.push(ConsoleLine {
+            is_cmd: false,
+            is_err,
+            text: text.into(),
         });
-        self.spawn_bg_poller(cx);
+    }
+
+    pub fn execute_console_command(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let cmd = raw.trim();
+        if cmd.is_empty() {
+            return;
+        }
+        self.state.console_lines.push(ConsoleLine {
+            is_cmd: true,
+            is_err: false,
+            text: format!("> {cmd}"),
+        });
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        let verb = parts[0].to_ascii_lowercase();
+        match verb.as_str() {
+            "help" | "?" => {
+                self.push_console_reply(
+                    "Commands: help | info | goto <va|name> | sig | sections | funcs [q] | theme <carbon|ida|binja> | clear",
+                    false,
+                );
+            }
+            "clear" => {
+                self.state.console_lines.clear();
+            }
+            "info" => {
+                if let Some(a) = &self.state.analysis {
+                    let msg = format!(
+                        "{} | {} {} | base=0x{:X} entry=0x{:X} | {} fns, {} strs, {} sections",
+                        a.image.file_name,
+                        a.image.format.display_name(),
+                        a.image.arch.display_name(),
+                        a.image.image_base,
+                        a.image.entry_point,
+                        a.functions.len(),
+                        a.strings.len(),
+                        a.image.sections.len()
+                    );
+                    self.push_console_reply(msg, false);
+                } else {
+                    self.push_console_reply("No binary loaded.", true);
+                }
+            }
+            "goto" | "g" => {
+                if let Some(&arg) = parts.get(1) {
+                    if let Some(va) = self.resolve_goto_query(arg) {
+                        self.jump_to_va(va, true, cx);
+                        self.push_console_reply(format!("Jumped to 0x{va:08X}"), false);
+                    } else {
+                        self.push_console_reply(format!("Target not found: {arg}"), true);
+                    }
+                } else {
+                    self.push_console_reply("Usage: goto <hex_va|symbol>", true);
+                }
+            }
+            "sig" => {
+                let va = self.state.current_va;
+                self.compute_sigmaker(va);
+                let pat = self.state.sigmaker_pattern.clone();
+                let m = self.state.sigmaker_matches;
+                if pat.is_empty() {
+                    self.push_console_reply("No signature generated at current VA.", true);
+                } else {
+                    self.push_console_reply(format!("SIG @ 0x{va:08X} ({m} matches): {pat}"), false);
+                }
+            }
+            "sections" => {
+                if let Some(a) = self.state.analysis.clone() {
+                    for s in a.image.sections.iter().take(24) {
+                        self.push_console_reply(
+                            format!(
+                                "{:<16} 0x{:08X}  size=0x{:X}  ent={:.2}",
+                                s.name, s.va, s.size, s.entropy
+                            ),
+                            false,
+                        );
+                    }
+                } else {
+                    self.push_console_reply("No binary loaded.", true);
+                }
+            }
+            "funcs" => {
+                let filter = parts.get(1).copied().unwrap_or("").to_ascii_lowercase();
+                if let Some(a) = self.state.analysis.clone() {
+                    let mut count = 0usize;
+                    for f in &a.functions {
+                        if filter.is_empty() || f.name.to_ascii_lowercase().contains(&filter) {
+                            self.push_console_reply(
+                                format!("0x{:08X}  {} ({} B)", f.va, f.name, f.size),
+                                false,
+                            );
+                            count += 1;
+                            if count >= 20 {
+                                break;
+                            }
+                        }
+                    }
+                    if count == 0 {
+                        self.push_console_reply("No matching functions.", false);
+                    }
+                } else {
+                    self.push_console_reply("No binary loaded.", true);
+                }
+            }
+            "theme" => {
+                if let Some(&arg) = parts.get(1)
+                    && let Some(tid) = ThemeId::from_cli(arg)
+                {
+                    self.set_theme(tid, cx);
+                    self.push_console_reply(format!("Switched theme to {}", tid.label()), false);
+                } else {
+                    self.push_console_reply("Usage: theme <carbon|ida|binja>", true);
+                }
+            }
+            _ => {
+                self.push_console_reply(format!("Unknown command `{verb}`. Type `help`."), true);
+            }
+        }
         cx.notify();
     }
 
@@ -532,7 +1326,7 @@ impl VoidWorkspace {
         };
         let default_name = format!("{}.c", analysis.image.file_name);
         let picked = rfd::FileDialog::new()
-            .set_title("Export Full Hex-Rays Pseudo-C")
+            .set_title("Export Full Pseudo-C")
             .set_file_name(&default_name)
             .add_filter("C Source", &["c"])
             .save_file();
@@ -542,24 +1336,149 @@ impl VoidWorkspace {
 
         let annotations = self.state.annotations.clone();
         let (tx, rx) = crossbeam_channel::unbounded::<BgEvent>();
-        self.state.bg_rx = Some(rx);
-        self.state.export_progress = Some((0.0, "Exporting C...".to_string()));
+        self.push_bg_receiver(rx, cx);
+        self.state.export_progress = Some((0.0, "Exporting Pseudo-C...".to_string()));
 
-        std::thread::spawn(move || {
+        let tx_prog = tx.clone();
+        if let Err(e) = spawn_guarded_thread("void-export-c", move || {
             let start = Instant::now();
-            let res = export_all_to_c(&analysis, &annotations, &out_path, |_pct, _msg| {})
-                .map(|stats| {
-                    (
-                        out_path.to_string_lossy().into_owned(),
-                        stats.functions_exported,
-                        start.elapsed().as_millis() as u64,
-                    )
+            match run_guarded("export_all_to_c_file", || {
+                export_all_to_c_file(&analysis, &annotations, &out_path, |pct, msg| {
+                    let _ = tx_prog.send(BgEvent::ExportProgress(pct, msg.to_string()));
                 })
-                .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(BgEvent::ExportFinished(res));
-        });
-        self.spawn_bg_poller(cx);
+            }) {
+                Ok(res) => {
+                    let mapped = res
+                        .map(|stats| {
+                            (
+                                out_path.to_string_lossy().into_owned(),
+                                stats.functions_exported,
+                                start.elapsed().as_millis() as u64,
+                            )
+                        })
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(BgEvent::ExportFinished(mapped));
+                }
+                Err(panic_info) => {
+                    let _ = tx.send(BgEvent::WorkerPanic {
+                        task: format!("Export Pseudo-C ({})", out_path.display()),
+                        cause: panic_info.cause,
+                        details: format!(
+                            "Location: {}\n\n{}",
+                            panic_info.location, panic_info.backtrace
+                        ),
+                        log_path: panic_info.log_path,
+                    });
+                }
+            }
+        }) {
+            self.state.export_progress = None;
+            self.show_error_report(
+                "Export Thread Spawn Failed",
+                format!("{e}"),
+                "Unable to spawn C export worker thread.".to_string(),
+                None,
+                cx,
+            );
+            return;
+        }
         cx.notify();
+    }
+
+    pub fn export_disasm_asm(&mut self, cx: &mut Context<Self>) {
+        let Some(analysis) = &self.state.analysis else {
+            self.set_status("Load a binary first", true, cx);
+            return;
+        };
+        let default_name = format!("{}.asm", analysis.image.file_name);
+        let Some(out_path) = rfd::FileDialog::new()
+            .set_title("Export Disassembly (.asm)")
+            .set_file_name(&default_name)
+            .add_filter("Assembly", &["asm", "s"])
+            .save_file()
+        else {
+            return;
+        };
+        match core_export_disasm_asm(analysis, &self.state.annotations, None, &out_path) {
+            Ok(cnt) => self.set_status(
+                format!("Exported {cnt} instructions to {}", out_path.display()),
+                false,
+                cx,
+            ),
+            Err(e) => self.set_status(format!("ASM export failed: {e}"), true, cx),
+        }
+    }
+
+    pub fn export_symbols_json(&mut self, cx: &mut Context<Self>) {
+        let Some(analysis) = &self.state.analysis else {
+            self.set_status("Load a binary first", true, cx);
+            return;
+        };
+        let default_name = format!("{}.symbols.json", analysis.image.file_name);
+        let Some(out_path) = rfd::FileDialog::new()
+            .set_title("Export Symbols JSON")
+            .set_file_name(&default_name)
+            .add_filter("JSON", &["json"])
+            .save_file()
+        else {
+            return;
+        };
+        match core_export_symbols_json(analysis, &self.state.annotations, &out_path) {
+            Ok(cnt) => self.set_status(
+                format!("Exported {cnt} symbols to {}", out_path.display()),
+                false,
+                cx,
+            ),
+            Err(e) => self.set_status(format!("Symbol export failed: {e}"), true, cx),
+        }
+    }
+
+    pub fn export_ida_idc_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(analysis) = &self.state.analysis else {
+            self.set_status("Load a binary first", true, cx);
+            return;
+        };
+        let default_name = format!("{}.idc", analysis.image.file_name);
+        let Some(out_path) = rfd::FileDialog::new()
+            .set_title("Export IDA Pro Script (.idc)")
+            .set_file_name(&default_name)
+            .add_filter("IDA Script", &["idc"])
+            .save_file()
+        else {
+            return;
+        };
+        match export_ida_idc(analysis, &self.state.annotations, &out_path) {
+            Ok(cnt) => self.set_status(
+                format!("Exported {cnt} entries to {}", out_path.display()),
+                false,
+                cx,
+            ),
+            Err(e) => self.set_status(format!("IDC export failed: {e}"), true, cx),
+        }
+    }
+
+    pub fn export_ghidra_py_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(analysis) = &self.state.analysis else {
+            self.set_status("Load a binary first", true, cx);
+            return;
+        };
+        let default_name = format!("{}_ghidra.py", analysis.image.file_name);
+        let Some(out_path) = rfd::FileDialog::new()
+            .set_title("Export Ghidra Python Script (.py)")
+            .set_file_name(&default_name)
+            .add_filter("Python Script", &["py"])
+            .save_file()
+        else {
+            return;
+        };
+        match export_ghidra_python(analysis, &self.state.annotations, &out_path) {
+            Ok(cnt) => self.set_status(
+                format!("Exported {cnt} entries to {}", out_path.display()),
+                false,
+                cx,
+            ),
+            Err(e) => self.set_status(format!("Ghidra script export failed: {e}"), true, cx),
+        }
     }
 
     pub fn save_project_dialog(&mut self, cx: &mut Context<Self>) {
@@ -567,14 +1486,14 @@ impl VoidWorkspace {
             self.set_status("Load a binary first", true, cx);
             return;
         };
-        let default_name = format!("{}.voidproj", analysis.image.file_name);
+        let default_name = format!("{}.vrev", analysis.image.file_name);
         let target = if let Some(p) = &self.state.project_path {
             PathBuf::from(p)
         } else {
             let Some(p) = rfd::FileDialog::new()
                 .set_title("Save Void-Reverse Project")
                 .set_file_name(&default_name)
-                .add_filter("Void Project", &["voidproj"])
+                .add_filter("Void Project", &["vrev", "voidproj"])
                 .save_file()
             else {
                 return;
@@ -594,7 +1513,7 @@ impl VoidWorkspace {
     pub fn load_project_dialog(&mut self, cx: &mut Context<Self>) {
         let Some(picked) = rfd::FileDialog::new()
             .set_title("Load Void-Reverse Project")
-            .add_filter("Void Project", &["voidproj"])
+            .add_filter("Void Project", &["vrev", "voidproj"])
             .pick_file()
         else {
             return;
@@ -605,6 +1524,7 @@ impl VoidWorkspace {
                 self.state.project_path = Some(picked.to_string_lossy().into_owned());
                 self.state.dirty_project = false;
                 self.state.decompile_cache.clear();
+                self.state.sync_local_types_from_db();
                 self.state.recompute_sidebar_filter();
                 if let Some(fva) = self.state.selected_func_va {
                     self.state.build_disasm_rows_for_func(fva);
@@ -644,6 +1564,20 @@ impl VoidWorkspace {
     }
 
     pub fn open_modal(&mut self, modal: ActiveModal, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.active_menu = ActiveMenu::None;
+        let placeholder = match &modal {
+            ActiveModal::CommandPalette => "Filter commands (e.g. export, graph, theme, sig)...",
+            ActiveModal::GoTo => "0x1c8ac0, off:0x200, or symbol name...",
+            ActiveModal::Xrefs(_) => "Filter xrefs by VA, function, or kind...",
+            ActiveModal::Rename(_) => "Enter new identifier...",
+            ActiveModal::Comment(_) => "Enter inline comment...",
+            ActiveModal::Retype(_) => "int64_t func_name(void* ctx, int flags)",
+            ActiveModal::AddStruct => "struct Name { uint32_t field; };",
+            ActiveModal::AobScan => "FD 7B ?? A9 ?? ?? ?? 91",
+            ActiveModal::TextSearch => "Enter text or string substring...",
+            ActiveModal::PatchBytes(_) => "Space-separated hex bytes (e.g. 90 90 90)...",
+            _ => "",
+        };
         let prefill = match &modal {
             ActiveModal::Rename(va) => self
                 .state
@@ -660,10 +1594,16 @@ impl VoidWorkspace {
                 .get(va)
                 .cloned()
                 .unwrap_or_default(),
+            ActiveModal::Retype(va) => self.state.function_prototype(*va),
+            ActiveModal::AddStruct => {
+                "struct CustomCtx { uint32_t magic; uint32_t flags; void* data; };".to_string()
+            }
             ActiveModal::AobScan => self.state.aob_input.value.clone(),
             _ => String::new(),
         };
         self.state.modal = modal;
+        self.state.modal_selected_idx = 0;
+        self.state.modal_input.placeholder = placeholder.to_string();
         self.state.modal_input.set_value(prefill);
         self.state.modal_input.focus.focus(window);
         cx.notify();
@@ -678,6 +1618,31 @@ impl VoidWorkspace {
     pub fn submit_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let val = self.state.modal_input.value.trim().to_string();
         let modal = self.state.modal.clone();
+        let sel_idx = self.state.modal_selected_idx;
+
+        if matches!(modal, ActiveModal::CommandPalette) {
+            let indices = filtered_palette_indices(&val);
+            if let Some(&cmd_i) = indices.get(sel_idx).or_else(|| indices.first()) {
+                let exec = palette_commands()[cmd_i].exec;
+                exec(self, window, cx);
+                return;
+            }
+            self.close_modal(window, cx);
+            return;
+        }
+
+        if let ActiveModal::Xrefs(va) = modal {
+            let rows = collect_modal_xrefs(self, va, &val);
+            if let Some(row) = rows.get(sel_idx).or_else(|| rows.first()) {
+                let target = row.target_va;
+                self.close_modal(window, cx);
+                self.jump_to_va(target, true, cx);
+                return;
+            }
+            self.close_modal(window, cx);
+            return;
+        }
+
         self.state.modal = ActiveModal::None;
         self.state.root_focus.focus(window);
 
@@ -690,11 +1655,17 @@ impl VoidWorkspace {
                 }
             }
             ActiveModal::Rename(va) => {
-                if val.is_empty() {
-                    self.state.annotations.renames.remove(&va);
+                let prev = self.state.annotations.renames.get(&va).cloned();
+                let next = (!val.is_empty()).then_some(val.clone());
+                if let Some(n) = &next {
+                    self.state.annotations.renames.insert(va, n.clone());
                 } else {
-                    self.state.annotations.renames.insert(va, val);
+                    self.state.annotations.renames.remove(&va);
                 }
+                self.state
+                    .undo_stack
+                    .push(UndoAction::Rename { va, prev, next });
+                self.state.redo_stack.clear();
                 self.state.dirty_project = true;
                 self.state.decompile_cache.remove(&va);
                 self.state.recompute_sidebar_filter();
@@ -704,21 +1675,87 @@ impl VoidWorkspace {
                 }
             }
             ActiveModal::Comment(va) => {
-                if val.is_empty() {
-                    self.state.annotations.comments.remove(&va);
+                let prev = self.state.annotations.comments.get(&va).cloned();
+                let next = (!val.is_empty()).then_some(val.clone());
+                if let Some(n) = &next {
+                    self.state.annotations.comments.insert(va, n.clone());
                 } else {
-                    self.state.annotations.comments.insert(va, val);
+                    self.state.annotations.comments.remove(&va);
                 }
+                self.state
+                    .undo_stack
+                    .push(UndoAction::Comment { va, prev, next });
+                self.state.redo_stack.clear();
                 self.state.dirty_project = true;
                 if let Some(fva) = self.state.selected_func_va {
-                    self.state.decompile_cache.remove(&fva);
-                    self.ensure_decompiled(fva);
+                    self.refresh_active_decompile(fva);
+                }
+            }
+            ActiveModal::Retype(va) => {
+                let prev = self.state.annotations.func_prototypes.get(&va).cloned();
+                let next = (!val.is_empty()).then_some(val.clone());
+                if let Some(n) = &next {
+                    self.state.annotations.set_func_prototype(va, n.clone());
+                    self.state.custom_prototypes.insert(va, n.clone());
+                } else {
+                    self.state.annotations.func_prototypes.remove(&va);
+                    self.state.custom_prototypes.remove(&va);
+                }
+                self.state
+                    .undo_stack
+                    .push(UndoAction::Prototype { va, prev, next });
+                self.state.redo_stack.clear();
+                self.state.dirty_project = true;
+                self.refresh_active_decompile(va);
+                self.set_status(format!("Updated prototype @ 0x{va:08x}"), false, cx);
+            }
+            ActiveModal::AddStruct => {
+                match self.state.annotations.types_db.parse_and_add_c_decl(&val) {
+                    Ok(names) if !names.is_empty() => {
+                        let first_name = names[0].clone();
+                        self.state.sync_local_types_from_db();
+                        if let Some(pos) = self
+                            .state
+                            .local_types
+                            .iter()
+                            .position(|t| t.name == first_name)
+                        {
+                            self.state.selected_type_index = pos;
+                        }
+                        self.state.view_mode = ViewMode::Types;
+                        self.state.dirty_project = true;
+                        self.set_status(format!("Added type `{first_name}`"), false, cx);
+                    }
+                    _ => {
+                        if let Some(def) = parse_c_struct_def(&val) {
+                            let name = def.name.clone();
+                            self.state.local_types.insert(0, def);
+                            self.state.selected_type_index = 0;
+                            self.state.view_mode = ViewMode::Types;
+                            self.state.dirty_project = true;
+                            self.set_status(format!("Added type `{name}`"), false, cx);
+                        } else {
+                            self.set_status(
+                                "Invalid C struct syntax (e.g. struct Foo { int a; void* b; };)",
+                                true,
+                                cx,
+                            );
+                        }
+                    }
                 }
             }
             ActiveModal::AobScan => {
                 if !val.is_empty() {
+                    self.state.search_mode = SearchMode::Aob;
                     self.state.aob_input.set_value(val.clone());
                     self.start_aob_scan(val, cx);
+                }
+            }
+            ActiveModal::TextSearch => {
+                if !val.is_empty() {
+                    self.state.search_mode = SearchMode::Text;
+                    self.state.aob_input.set_value(val.clone());
+                    self.run_drawer_search(val, cx);
                 }
             }
             ActiveModal::PatchBytes(va) => {
@@ -739,22 +1776,32 @@ impl VoidWorkspace {
                             .read_bytes(va, bytes.len())
                             .map(|s| s.to_vec())
                             .unwrap_or_else(|| vec![0; bytes.len()]);
-                        self.state.annotations.patches.push(BytePatch {
+                        let patch = BytePatch {
                             va,
                             original: orig,
                             patched: bytes,
                             note: None,
-                        });
+                        };
+                        self.state.annotations.push_patch(patch.clone());
+                        self.state
+                            .undo_stack
+                            .push(UndoAction::PatchAdded { patch });
+                        self.state.redo_stack.clear();
                         self.state.dirty_project = true;
                         self.state.show_bottom = true;
                         self.state.bottom_tab = BottomTab::Patches;
+                        self.reapply_live_patches_for_va(va);
                         self.set_status(format!("Patched bytes @ 0x{va:08x}"), false, cx);
                     }
                 } else {
                     self.set_status("Invalid hex byte sequence", true, cx);
                 }
             }
-            ActiveModal::CommandPalette | ActiveModal::None => {}
+            ActiveModal::SigMaker(_)
+            | ActiveModal::ErrorReport { .. }
+            | ActiveModal::CommandPalette
+            | ActiveModal::Xrefs(_)
+            | ActiveModal::None => {}
         }
         cx.notify();
     }
@@ -763,6 +1810,24 @@ impl VoidWorkspace {
         let trimmed = q.trim();
         if trimmed.is_empty() {
             return None;
+        }
+        // Support file offset syntax: `off:0x200` or `file:200`
+        if let Some(rest) = trimmed
+            .strip_prefix("off:")
+            .or_else(|| trimmed.strip_prefix("file:"))
+        {
+            let hex = rest
+                .trim()
+                .strip_prefix("0x")
+                .or_else(|| rest.trim().strip_prefix("0X"))
+                .unwrap_or(rest.trim());
+            if let Ok(off) = usize::from_str_radix(hex, 16) {
+                return self
+                    .state
+                    .analysis
+                    .as_ref()
+                    .and_then(|a| a.image.offset_to_va(off));
+            }
         }
         let hex_str = trimmed
             .strip_prefix("0x")
@@ -803,28 +1868,63 @@ impl VoidWorkspace {
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // 1. Route to active modal input
+        // Dismiss open dropdown menu on Escape
+        if !matches!(self.state.active_menu, ActiveMenu::None) && ev.keystroke.key == "escape" {
+            self.state.active_menu = ActiveMenu::None;
+            cx.notify();
+            return;
+        }
+
+        // 1. Route to active modal (with Up/Down navigation for CommandPalette & Xrefs!)
         if !matches!(self.state.modal, ActiveModal::None) {
-            if matches!(self.state.modal, ActiveModal::CommandPalette) {
-                if ev.keystroke.key == "escape" {
+            if matches!(
+                self.state.modal,
+                ActiveModal::SigMaker(_) | ActiveModal::ErrorReport { .. }
+            ) {
+                if ev.keystroke.key == "escape" || ev.keystroke.key == "enter" {
                     self.close_modal(window, cx);
                 }
                 return;
             }
+            if matches!(
+                self.state.modal,
+                ActiveModal::CommandPalette | ActiveModal::Xrefs(_)
+            ) {
+                match ev.keystroke.key.as_str() {
+                    "up" => {
+                        self.state.modal_selected_idx =
+                            self.state.modal_selected_idx.saturating_sub(1);
+                        cx.notify();
+                        return;
+                    }
+                    "down" => {
+                        self.state.modal_selected_idx =
+                            self.state.modal_selected_idx.saturating_add(1);
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             match self.state.modal_input.handle_key_down(ev, cx) {
                 TextInputOutcome::Submit => self.submit_modal(window, cx),
                 TextInputOutcome::Cancel => self.close_modal(window, cx),
-                TextInputOutcome::Changed | TextInputOutcome::Ignored => cx.notify(),
+                TextInputOutcome::Changed => {
+                    self.state.modal_selected_idx = 0;
+                    cx.notify();
+                }
+                TextInputOutcome::Ignored => cx.notify(),
             }
             return;
         }
 
-        // 2. Route to focused sidebar filter or AOB input (allow Ctrl+O/S/E/K global shortcuts)
+        // 2. Route to focused inline text inputs
         let is_global_ctrl = ev.keystroke.modifiers.control
             && matches!(
                 ev.keystroke.key.as_str(),
-                "o" | "O" | "s" | "S" | "e" | "E" | "k" | "K"
+                "o" | "O" | "s" | "S" | "p" | "P" | "k" | "K"
             );
+
         if !is_global_ctrl && self.state.sidebar_filter.focus.is_focused(window) {
             match self.state.sidebar_filter.handle_key_down(ev, cx) {
                 TextInputOutcome::Changed => {
@@ -840,12 +1940,23 @@ impl VoidWorkspace {
             return;
         }
 
+        if !is_global_ctrl && self.state.types_filter.focus.is_focused(window) {
+            match self.state.types_filter.handle_key_down(ev, cx) {
+                TextInputOutcome::Cancel => {
+                    self.state.root_focus.focus(window);
+                    cx.notify();
+                }
+                _ => cx.notify(),
+            }
+            return;
+        }
+
         if !is_global_ctrl && self.state.aob_input.focus.is_focused(window) {
             match self.state.aob_input.handle_key_down(ev, cx) {
                 TextInputOutcome::Submit => {
-                    let pat = self.state.aob_input.value.clone();
-                    if !pat.trim().is_empty() {
-                        self.start_aob_scan(pat, cx);
+                    let q = self.state.aob_input.value.clone();
+                    if !q.trim().is_empty() {
+                        self.run_drawer_search(q, cx);
                     }
                 }
                 TextInputOutcome::Cancel => {
@@ -857,7 +1968,23 @@ impl VoidWorkspace {
             return;
         }
 
-        // 3. Global IDE hotkeys
+        if !is_global_ctrl && self.state.console_input.focus.is_focused(window) {
+            match self.state.console_input.handle_key_down(ev, cx) {
+                TextInputOutcome::Submit => {
+                    let cmd = self.state.console_input.value.clone();
+                    self.state.console_input.clear();
+                    self.execute_console_command(&cmd, cx);
+                }
+                TextInputOutcome::Cancel => {
+                    self.state.root_focus.focus(window);
+                    cx.notify();
+                }
+                TextInputOutcome::Changed | TextInputOutcome::Ignored => cx.notify(),
+            }
+            return;
+        }
+
+        // 3. Global IDA Pro / Ghidra IDE hotkeys
         let ks = &ev.keystroke;
         let key = ks.key.as_str();
 
@@ -865,8 +1992,18 @@ impl VoidWorkspace {
             match key {
                 "o" | "O" => self.open_binary_dialog(cx),
                 "s" | "S" => self.save_project_dialog(cx),
-                "e" | "E" => self.export_all_c(cx),
-                "k" | "K" => self.open_modal(ActiveModal::CommandPalette, window, cx),
+                "p" | "P" | "k" | "K" => {
+                    self.open_modal(ActiveModal::CommandPalette, window, cx)
+                }
+                "e" | "E" => {
+                    if ks.modifiers.shift {
+                        self.export_all_c(cx);
+                    } else if self.state.current_va != 0 {
+                        self.open_modal(ActiveModal::PatchBytes(self.state.current_va), window, cx);
+                    }
+                }
+                "z" | "Z" => self.undo(cx),
+                "y" | "Y" => self.redo(cx),
                 "f" | "F" => {
                     if ks.modifiers.shift {
                         self.open_modal(ActiveModal::AobScan, window, cx);
@@ -885,6 +2022,8 @@ impl VoidWorkspace {
             match key {
                 "left" => self.nav_back(cx),
                 "right" => self.nav_forward(cx),
+                "b" | "B" => self.open_modal(ActiveModal::AobScan, window, cx),
+                "t" | "T" => self.open_modal(ActiveModal::TextSearch, window, cx),
                 _ => {}
             }
             return;
@@ -892,10 +2031,21 @@ impl VoidWorkspace {
 
         match key {
             "g" | "G" => self.open_modal(ActiveModal::GoTo, window, cx),
+            "x" | "X" => {
+                if self.state.current_va != 0 {
+                    self.open_modal(ActiveModal::Xrefs(self.state.current_va), window, cx);
+                }
+            }
             "n" | "N" => {
                 let target = self.state.selected_func_va.unwrap_or(self.state.current_va);
                 if target != 0 {
                     self.open_modal(ActiveModal::Rename(target), window, cx);
+                }
+            }
+            "y" | "Y" => {
+                let target = self.state.selected_func_va.unwrap_or(self.state.current_va);
+                if target != 0 {
+                    self.open_modal(ActiveModal::Retype(target), window, cx);
                 }
             }
             ";" => {
@@ -904,21 +2054,21 @@ impl VoidWorkspace {
                 }
             }
             "b" | "B" => self.toggle_bookmark(self.state.current_va, cx),
-            "p" | "P" => {
+            "tab" => {
+                self.state.view_mode = match self.state.view_mode {
+                    ViewMode::Disasm => ViewMode::Decompile,
+                    ViewMode::Decompile => ViewMode::Disasm,
+                    _ => ViewMode::Decompile,
+                };
                 if self.state.current_va != 0 {
-                    self.open_modal(ActiveModal::PatchBytes(self.state.current_va), window, cx);
+                    self.sync_decompile_highlight_for_va(self.state.current_va);
                 }
-            }
-            "x" | "X" => {
-                self.state.show_inspector = !self.state.show_inspector;
                 cx.notify();
             }
             "space" => {
                 self.state.view_mode = match self.state.view_mode {
-                    ViewMode::Split => ViewMode::Graph,
                     ViewMode::Graph => ViewMode::Disasm,
-                    ViewMode::Disasm => ViewMode::Decompile,
-                    _ => ViewMode::Split,
+                    _ => ViewMode::Graph,
                 };
                 cx.notify();
             }
@@ -926,10 +2076,65 @@ impl VoidWorkspace {
             _ => {}
         }
     }
+
+    fn handle_splitter_move(&mut self, ev: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+        if self.state.drag_splitter == DragSplitter::None {
+            return;
+        }
+        let mx: f32 = ev.position.x.into();
+        let my: f32 = ev.position.y.into();
+        match self.state.drag_splitter {
+            DragSplitter::Sidebar => {
+                let delta = mx - self.state.drag_origin_px;
+                self.state.sidebar_width = (self.state.drag_initial_val + delta).clamp(210.0, 520.0);
+                cx.notify();
+            }
+            DragSplitter::Inspector => {
+                let delta = self.state.drag_origin_px - mx;
+                self.state.inspector_width =
+                    (self.state.drag_initial_val + delta).clamp(220.0, 520.0);
+                cx.notify();
+            }
+            DragSplitter::BottomDrawer => {
+                let delta = self.state.drag_origin_px - my;
+                self.state.drawer_height = (self.state.drag_initial_val + delta).clamp(120.0, 440.0);
+                cx.notify();
+            }
+            DragSplitter::SplitCenter => {
+                let vw: f32 = window.viewport_size().width.into();
+                let sb_w = if self.state.show_sidebar {
+                    self.state.sidebar_width
+                } else {
+                    0.0
+                };
+                let insp_w = if self.state.show_inspector {
+                    self.state.inspector_width
+                } else {
+                    0.0
+                };
+                let center_w = (vw - sb_w - insp_w).max(320.0);
+                let delta_ratio = (mx - self.state.drag_origin_px) / center_w;
+                self.state.split_ratio =
+                    (self.state.drag_initial_val + delta_ratio).clamp(0.25, 0.75);
+                cx.notify();
+            }
+            DragSplitter::None => {}
+        }
+    }
+
+    fn handle_splitter_up(&mut self, _ev: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self.state.drag_splitter != DragSplitter::None {
+            self.state.drag_splitter = DragSplitter::None;
+            cx.notify();
+        }
+    }
 }
 
 impl Render for VoidWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        theme::set_active_theme(self.state.theme);
+        let t = theme::p();
+
         let mut root = div()
             .id("void-root")
             .track_focus(&self.state.root_focus)
@@ -939,13 +2144,28 @@ impl Render for VoidWorkspace {
             .w_full()
             .flex()
             .flex_col()
-            .bg(c(theme::BG_BASE))
-            .text_color(c(theme::TEXT_PRIMARY))
+            .bg(c(t.bg_base))
+            .text_color(c(t.text_primary))
             .font_family(theme::FONT_UI)
             .on_key_down(cx.listener(|this, ev, window, cx| {
                 this.handle_key_down(ev, window, cx);
             }))
-            .child(self.render_top_bar(cx))
+            .on_mouse_move(cx.listener(|this, ev, window, cx| {
+                this.handle_splitter_move(ev, window, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev, _w, cx| {
+                    this.handle_splitter_up(ev, cx);
+                }),
+            )
+            // Compact workstation toolbar (28px, zero truncated chips, zero AI-slop pills)
+            .child(self.render_toolbar(cx))
+            // IDA-style Interactive Binary Navigation Band (16px)
+            .when(self.state.show_nav_band, |d| {
+                d.child(render_nav_band(self, cx))
+            })
+            // Main 3-column workbench with live drag-resizable splitters
             .child(
                 div()
                     .flex_1()
@@ -953,26 +2173,41 @@ impl Render for VoidWorkspace {
                     .w_full()
                     .flex()
                     .when(self.state.show_sidebar, |d| {
-                        d.child(render_sidebar(self, window, cx))
+                        d.child(render_sidebar(self, window, cx)).child(
+                            self.render_v_splitter("split-sidebar", DragSplitter::Sidebar, cx),
+                        )
                     })
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .h_full()
+                            .min_h_0()
                             .flex()
                             .flex_col()
                             .child(self.render_center_workspace(window, cx))
                             .when(self.state.show_bottom, |d| {
-                                d.child(self.render_bottom_drawer(window, cx))
+                                d.child(self.render_h_splitter("split-drawer", cx))
+                                    .child(render_bottom_drawer(self, window, cx))
                             }),
                     )
                     .when(self.state.show_inspector, |d| {
-                        d.child(render_inspector(self, window, cx))
+                        d.child(self.render_v_splitter(
+                            "split-inspector",
+                            DragSplitter::Inspector,
+                            cx,
+                        ))
+                        .child(render_inspector(self, window, cx))
                     }),
             )
             .child(self.render_status_bar(cx));
 
+        // Active menu dropdown overlay (anchored directly under menu bar)
+        if let Some(menu_overlay) = render_menu_dropdown_overlay(self, cx) {
+            root = root.child(menu_overlay);
+        }
+
+        // Active modal overlay (GoTo, XREFs, Command Palette, Rename, Retype, Patch, SigMaker)
         if let Some(modal) = render_modal_overlay(self, window, cx) {
             root = root.child(modal);
         }
@@ -982,102 +2217,177 @@ impl Render for VoidWorkspace {
             .size_full()
             .flex()
             .flex_col()
-            .bg(c(theme::BG_BASE))
-            .child(crate::ui::titlebar::render_titlebar(self, window))
+            .bg(c(t.bg_base))
+            .child(render_titlebar(self, window, cx))
             .child(root)
     }
 }
 
 impl VoidWorkspace {
-    fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pill = if let Some(a) = &self.state.analysis {
-            format!(
-                "{} | {} | {} | {} fns",
-                a.image.file_name,
-                a.image.format.display_name(),
-                a.image.arch.display_name(),
-                a.functions.len(),
+    fn render_v_splitter(
+        &self,
+        id: &'static str,
+        target: DragSplitter,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = theme::p();
+        let active = self.state.drag_splitter == target;
+        div()
+            .id(id)
+            .w(px(4.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(if active { c(t.accent) } else { c(t.border) })
+            .cursor_col_resize()
+            .hover(|s| s.bg(c(t.border_active)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                    this.state.drag_splitter = target;
+                    this.state.drag_origin_px = ev.position.x.into();
+                    this.state.drag_initial_val = match target {
+                        DragSplitter::Sidebar => this.state.sidebar_width,
+                        DragSplitter::Inspector => this.state.inspector_width,
+                        DragSplitter::SplitCenter => this.state.split_ratio,
+                        _ => 0.0,
+                    };
+                    cx.notify();
+                }),
             )
-        } else {
-            "No binary loaded".to_string()
-        };
+    }
+
+    fn render_h_splitter(&self, id: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::p();
+        let active = self.state.drag_splitter == DragSplitter::BottomDrawer;
+        div()
+            .id(id)
+            .h(px(4.0))
+            .flex_shrink_0()
+            .w_full()
+            .bg(if active { c(t.accent) } else { c(t.border) })
+            .cursor_row_resize()
+            .hover(|s| s.bg(c(t.border_active)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                    this.state.drag_splitter = DragSplitter::BottomDrawer;
+                    this.state.drag_origin_px = ev.position.y.into();
+                    this.state.drag_initial_val = this.state.drawer_height;
+                    cx.notify();
+                }),
+            )
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::p();
+        let can_back = !self.state.nav_back.is_empty();
+        let can_fwd = !self.state.nav_forward.is_empty();
 
         div()
-            .h(px(36.0))
+            .h(px(28.0))
+            .flex_shrink_0()
             .w_full()
             .px(px(8.0))
-            .bg(c(theme::BG_SURFACE))
+            .bg(c(t.bg_surface))
             .border_b_1()
-            .border_color(c(theme::BORDER))
+            .border_color(c(t.border))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .min_w_0()
-                    .flex_1()
-                    .child(top_btn(
-                        "top-open",
-                        "Open",
-                        false,
-                        cx.listener(|this, _ev, _w, cx| this.open_binary_dialog(cx)),
-                    ))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .max_w(px(480.0))
-                            .overflow_x_hidden()
-                            .whitespace_nowrap()
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(3.0))
-                            .bg(c(theme::BG_PANEL))
-                            .border_1()
-                            .border_color(c(theme::BORDER))
-                            .font_family(theme::FONT_MONO)
-                            .text_size(px(10.5))
-                            .text_color(c(theme::TEXT_SECONDARY))
-                            .child(pill),
-                    ),
-            )
-            // View mode switcher
+            // Left: history + Open + GoTo + XREFs
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
-                    .p(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(c(theme::BG_BASE))
-                    .border_1()
-                    .border_color(c(theme::BORDER))
+                    .gap(px(3.0))
+                    .child(tb_btn(
+                        "tb-back",
+                        "<",
+                        false,
+                        can_back,
+                        cx.listener(|this, _ev, _w, cx| this.nav_back(cx)),
+                    ))
+                    .child(tb_btn(
+                        "tb-fwd",
+                        ">",
+                        false,
+                        can_fwd,
+                        cx.listener(|this, _ev, _w, cx| this.nav_forward(cx)),
+                    ))
+                    .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(c(t.border)))
+                    .child(tb_btn(
+                        "tb-open",
+                        "Open",
+                        false,
+                        true,
+                        cx.listener(|this, _ev, _w, cx| this.open_binary_dialog(cx)),
+                    ))
+                    .child(tb_btn(
+                        "tb-goto",
+                        "GoTo",
+                        false,
+                        true,
+                        cx.listener(|this, _ev, w, cx| this.open_modal(ActiveModal::GoTo, w, cx)),
+                    ))
+                    .child(tb_btn(
+                        "tb-xrefs",
+                        "XREFs",
+                        false,
+                        true,
+                        cx.listener(|this, _ev, w, cx| {
+                            let va = this.state.current_va;
+                            if va != 0 {
+                                this.open_modal(ActiveModal::Xrefs(va), w, cx);
+                            }
+                        }),
+                    ))
+                    .child(tb_btn(
+                        "tb-search",
+                        "Search",
+                        false,
+                        true,
+                        cx.listener(|this, _ev, w, cx| this.open_modal(ActiveModal::AobScan, w, cx)),
+                    )),
+            )
+            // Center: crisp IDE view tabs (flat underline tabs, zero bubbly pills)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(1.0))
                     .children(ViewMode::ALL.iter().enumerate().map(|(i, &vm)| {
                         let active = self.state.view_mode == vm;
                         div()
-                            .id(("vm-btn", i))
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(3.0))
+                            .id(("vm-tab", i))
+                            .h_full()
+                            .px(px(9.0))
+                            .flex()
+                            .items_center()
                             .bg(if active {
-                                c(theme::ACCENT_DIM)
+                                c(t.bg_base)
                             } else {
-                                ca(theme::BG_BASE, 0)
+                                ca(t.bg_surface, 0)
                             })
+                            .border_b_2()
+                            .border_color(if active {
+                                c(t.accent)
+                            } else {
+                                ca(t.border, 0)
+                            })
+                            .font_family(theme::FONT_UI)
                             .text_size(px(11.0))
                             .text_color(if active {
-                                c(theme::ACCENT)
+                                c(t.text_primary)
                             } else {
-                                c(theme::TEXT_SECONDARY)
+                                c(t.text_secondary)
                             })
                             .cursor_pointer()
-                            .hover(|s| s.bg(c(theme::BG_HOVER)))
+                            .hover(|s| s.bg(c(t.bg_hover)).text_color(c(t.text_primary)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _ev, _w, cx| {
@@ -1088,61 +2398,46 @@ impl VoidWorkspace {
                             .child(vm.label())
                     })),
             )
-            // Right quick actions
+            // Right: Save + Pane dock toggles
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(3.0))
-                    .child(top_btn(
-                        "top-goto",
-                        "GoTo",
-                        false,
-                        cx.listener(|this, _ev, w, cx| this.open_modal(ActiveModal::GoTo, w, cx)),
-                    ))
-                    .child(top_btn(
-                        "top-aob",
-                        "AOB",
-                        false,
-                        cx.listener(|this, _ev, w, cx| {
-                            this.open_modal(ActiveModal::AobScan, w, cx)
-                        }),
-                    ))
-                    .child(top_btn(
-                        "top-export",
-                        "Export .c",
-                        false,
-                        cx.listener(|this, _ev, _w, cx| this.export_all_c(cx)),
-                    ))
-                    .child(top_btn(
-                        "top-save",
+                    .child(tb_btn(
+                        "tb-save",
                         if self.state.dirty_project { "Save*" } else { "Save" },
                         self.state.dirty_project,
+                        true,
                         cx.listener(|this, _ev, _w, cx| this.save_project_dialog(cx)),
                     ))
-                    .child(top_btn(
-                        "top-sb",
+                    .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(c(t.border)))
+                    .child(tb_btn(
+                        "tb-nav",
                         "Nav",
                         self.state.show_sidebar,
+                        true,
                         cx.listener(|this, _ev, _w, cx| {
                             this.state.show_sidebar = !this.state.show_sidebar;
                             cx.notify();
                         }),
                     ))
-                    .child(top_btn(
-                        "top-insp",
+                    .child(tb_btn(
+                        "tb-insp",
                         "Insp",
                         self.state.show_inspector,
+                        true,
                         cx.listener(|this, _ev, _w, cx| {
                             this.state.show_inspector = !this.state.show_inspector;
                             cx.notify();
                         }),
                     ))
-                    .child(top_btn(
-                        "top-bot",
+                    .child(tb_btn(
+                        "tb-drawer",
                         "Drawer",
                         self.state.show_bottom,
+                        true,
                         cx.listener(|this, _ev, _w, cx| {
                             this.state.show_bottom = !this.state.show_bottom;
                             cx.notify();
@@ -1156,6 +2451,7 @@ impl VoidWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let t = theme::p();
         if self.state.is_analyzing {
             let p = self.state.progress.clone();
             let pct = p.as_ref().map(|x| x.percent.clamp(0.0, 1.0)).unwrap_or(0.05);
@@ -1179,15 +2475,15 @@ impl VoidWorkspace {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(c(theme::BG_BASE))
+                .bg(c(t.bg_base))
                 .child(
                     div()
                         .w(px(440.0))
-                        .p(px(20.0))
-                        .bg(c(theme::BG_PANEL))
+                        .p(px(18.0))
+                        .bg(c(t.bg_panel))
                         .border_1()
-                        .border_color(c(theme::BORDER))
-                        .rounded(px(5.0))
+                        .border_color(c(t.border))
+                        .rounded(px(2.0))
                         .flex()
                         .flex_col()
                         .gap(px(10.0))
@@ -1199,43 +2495,37 @@ impl VoidWorkspace {
                                 .child(
                                     div()
                                         .font_family(theme::FONT_MONO)
-                                        .text_size(px(12.0))
-                                        .text_color(c(theme::ACCENT))
+                                        .text_size(px(11.5))
+                                        .text_color(c(t.accent))
                                         .child("MULTI-THREADED ANALYSIS"),
                                 )
                                 .child(
                                     div()
                                         .font_family(theme::FONT_MONO)
-                                        .text_size(px(11.5))
-                                        .text_color(c(theme::TEXT_PRIMARY))
+                                        .text_size(px(11.0))
+                                        .text_color(c(t.text_primary))
                                         .child(format!("{:.0}%", pct * 100.0)),
                                 ),
                         )
                         .child(
                             div()
                                 .w_full()
-                                .h(px(6.0))
-                                .rounded(px(3.0))
-                                .bg(c(theme::BG_BASE))
+                                .h(px(4.0))
+                                .bg(c(t.bg_base))
                                 .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(px(400.0 * pct))
-                                        .bg(c(theme::ACCENT)),
-                                ),
+                                .child(div().h_full().w(px(404.0 * pct)).bg(c(t.accent))),
                         )
                         .child(
                             div()
                                 .text_size(px(11.5))
-                                .text_color(c(theme::TEXT_SECONDARY))
+                                .text_color(c(t.text_secondary))
                                 .child(msg),
                         )
                         .child(
                             div()
                                 .font_family(theme::FONT_MONO)
                                 .text_size(px(10.5))
-                                .text_color(c(theme::TEXT_MUTED))
+                                .text_color(c(t.text_muted))
                                 .child(stats),
                         ),
                 )
@@ -1243,723 +2533,62 @@ impl VoidWorkspace {
         }
 
         match self.state.view_mode {
-            ViewMode::Overview => self.render_overview(cx).into_any_element(),
-            ViewMode::Split => div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .border_r_1()
-                        .border_color(c(theme::BORDER))
-                        .flex()
-                        .child(render_disasm_view(self, window, cx)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .flex()
-                        .child(render_decompile_view(self, window, cx)),
-                )
-                .into_any_element(),
+            ViewMode::Overview => render_overview_view(self, window, cx).into_any_element(),
+            ViewMode::Split => {
+                let vw: f32 = window.viewport_size().width.into();
+                let sb_w = if self.state.show_sidebar {
+                    self.state.sidebar_width
+                } else {
+                    0.0
+                };
+                let insp_w = if self.state.show_inspector {
+                    self.state.inspector_width
+                } else {
+                    0.0
+                };
+                let center_w = (vw - sb_w - insp_w - 12.0).max(320.0);
+                let left_w = (center_w * self.state.split_ratio.clamp(0.25, 0.75)).max(180.0);
+
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .child(
+                        div()
+                            .w(px(left_w))
+                            .flex_shrink_0()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .child(render_disasm_view(self, window, cx)),
+                    )
+                    .child(self.render_v_splitter(
+                        "split-center-div",
+                        DragSplitter::SplitCenter,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .child(render_decompile_view(self, window, cx)),
+                    )
+                    .into_any_element()
+            }
             ViewMode::Disasm => render_disasm_view(self, window, cx).into_any_element(),
             ViewMode::Decompile => render_decompile_view(self, window, cx).into_any_element(),
             ViewMode::Graph => render_graph_view(self, window, cx).into_any_element(),
+            ViewMode::CallGraph => render_callgraph_view(self, window, cx).into_any_element(),
             ViewMode::Hex => render_hex_view(self, window, cx).into_any_element(),
+            ViewMode::Types => render_types_view(self, window, cx).into_any_element(),
         }
     }
 
-    fn render_overview(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(analysis) = &self.state.analysis else {
-            return div()
-                .id("overview-empty")
-                .flex_1()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(c(theme::BG_BASE))
-                .child(
-                    div()
-                        .w(px(520.0))
-                        .p(px(24.0))
-                        .bg(c(theme::BG_PANEL))
-                        .border_1()
-                        .border_color(c(theme::BORDER))
-                        .rounded(px(6.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .font_family(theme::FONT_MONO)
-                                        .text_size(px(16.0))
-                                        .text_color(c(theme::ACCENT))
-                                        .child("VOID-REVERSE"),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(theme::FONT_MONO)
-                                        .text_size(px(11.0))
-                                        .text_color(c(theme::TEXT_MUTED))
-                                        .child("ELF / PE / Mach-O Workstation"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(c(theme::TEXT_SECONDARY))
-                                .child("Multi-threaded disassembly, CFG graph, XREFs, AOB scanning, and Hex-Rays-style Pseudo-C decompilation."),
-                        )
-                        .child(
-                            div()
-                                .id("ov-open-btn")
-                                .px(px(14.0))
-                                .py(px(8.0))
-                                .rounded(px(4.0))
-                                .bg(c(theme::ACCENT_DIM))
-                                .border_1()
-                                .border_color(c(theme::ACCENT))
-                                .text_size(px(12.0))
-                                .text_color(c(theme::ACCENT))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(c(theme::BG_HOVER)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _ev, _w, cx| this.open_binary_dialog(cx)),
-                                )
-                                .child("Open Binary File (Ctrl+O)"),
-                        )
-                        .when(!self.state.recent_files.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .pt(px(4.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(c(theme::TEXT_MUTED))
-                                            .child("QUICK OPEN"),
-                                    )
-                                    .children(self.state.recent_files.iter().enumerate().map(|(i, r)| {
-                                        let p = r.path.clone();
-                                        div()
-                                            .id(("recent-bin", i))
-                                            .px(px(10.0))
-                                            .py(px(6.0))
-                                            .rounded(px(3.0))
-                                            .bg(c(theme::BG_SURFACE))
-                                            .border_1()
-                                            .border_color(c(theme::BORDER_SUBTLE))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(c(theme::BG_HOVER)))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _ev, _w, cx| {
-                                                    this.start_loading_binary(p.clone(), cx);
-                                                }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_family(theme::FONT_MONO)
-                                                    .text_size(px(11.5))
-                                                    .text_color(c(theme::TEXT_PRIMARY))
-                                                    .child(r.name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_family(theme::FONT_MONO)
-                                                    .text_size(px(10.5))
-                                                    .text_color(c(theme::TEXT_MUTED))
-                                                    .child(r.summary.clone()),
-                                            )
-                                    })),
-                            )
-                        }),
-                );
-        };
-
-        let img = &analysis.image;
-        let sec = &img.security;
-        let relro_str = match sec.relro {
-            RelroLevel::Full => "FULL RELRO",
-            RelroLevel::Partial => "PARTIAL RELRO",
-            RelroLevel::None => "NO RELRO",
-        };
-
-        div()
-            .id("overview-scroll")
-            .flex_1()
-            .h_full()
-            .overflow_y_scroll()
-            .p(px(16.0))
-            .bg(c(theme::BG_BASE))
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            // Metadata grid
-            .child(
-                div()
-                    .p(px(14.0))
-                    .bg(c(theme::BG_PANEL))
-                    .border_1()
-                    .border_color(c(theme::BORDER))
-                    .rounded(px(4.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .font_family(theme::FONT_MONO)
-                                    .text_size(px(13.0))
-                                    .text_color(c(theme::ACCENT))
-                                    .child(img.file_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .font_family(theme::FONT_MONO)
-                                    .text_size(px(11.0))
-                                    .text_color(c(theme::TEXT_MUTED))
-                                    .child(img.path.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(16.0))
-                            .child(meta_kv("FORMAT", img.format.display_name()))
-                            .child(meta_kv("ARCH", img.arch.display_name()))
-                            .child(meta_kv("SIZE", &format_bytes(img.file_size)))
-                            .child(meta_kv("ENTRY", &format!("0x{:08X}", img.entry_point)))
-                            .child(meta_kv("BASE", &format!("0x{:08X}", img.image_base)))
-                            .child(meta_kv("ENTROPY", &format!("{:.3}", img.overall_entropy)))
-                            .child(meta_kv("FUNCTIONS", &analysis.functions.len().to_string()))
-                            .child(meta_kv("STRINGS", &analysis.strings.len().to_string())),
-                    )
-                    // Security badges
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            .child(mitigation_badge("PIE", sec.pie))
-                            .child(mitigation_badge("NX", sec.nx))
-                            .child(mitigation_badge(relro_str, !matches!(sec.relro, RelroLevel::None)))
-                            .child(mitigation_badge("CANARY", sec.stack_canary))
-                            .child(mitigation_badge("ASLR", sec.aslr))
-                            .child(mitigation_badge("CFG", sec.cfg))
-                            .child(mitigation_badge("STRIPPED", sec.stripped)),
-                    ),
-            )
-            // Section Shannon Entropy chart
-            .child(
-                div()
-                    .p(px(14.0))
-                    .bg(c(theme::BG_PANEL))
-                    .border_1()
-                    .border_color(c(theme::BORDER))
-                    .rounded(px(4.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .pb(px(4.0))
-                            .border_b_1()
-                            .border_color(c(theme::BORDER))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(c(theme::TEXT_SECONDARY))
-                                    .child("SECTION SHANNON ENTROPY (>7.20 indicates compressed/encrypted payload)"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(theme::FONT_MONO)
-                                    .text_size(px(10.5))
-                                    .text_color(c(theme::TEXT_MUTED))
-                                    .child(format!("{} sections", img.sections.len())),
-                            ),
-                    )
-                    .children(img.sections.iter().enumerate().map(|(i, s)| {
-                        let ratio = (s.entropy / 8.0).clamp(0.0, 1.0) as f32;
-                        let bar_col = if s.entropy > 7.2 {
-                            theme::STATUS_ERR
-                        } else if s.executable {
-                            theme::ACCENT
-                        } else {
-                            theme::STATUS_OK
-                        };
-                        let sva = s.va;
-                        div()
-                            .id(("ov-sec", i))
-                            .h(px(22.0))
-                            .px(px(6.0))
-                            .rounded(px(2.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .font_family(theme::FONT_MONO)
-                            .text_size(px(11.0))
-                            .cursor_pointer()
-                            .hover(|st| st.bg(c(theme::BG_HOVER)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, _w, cx| {
-                                    this.jump_to_va(sva, true, cx);
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .w(px(130.0))
-                                    .overflow_x_hidden()
-                                    .whitespace_nowrap()
-                                    .text_color(c(theme::TEXT_PRIMARY))
-                                    .child(s.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(82.0))
-                                    .text_color(c(theme::SYN_ADDRESS))
-                                    .child(format!("{:08x}", s.va)),
-                            )
-                            .child(
-                                div()
-                                    .w(px(76.0))
-                                    .text_color(c(theme::TEXT_MUTED))
-                                    .child(format_bytes(s.size)),
-                            )
-                            .child(
-                                div()
-                                    .w(px(36.0))
-                                    .text_color(c(theme::TEXT_SECONDARY))
-                                    .child(format!(
-                                        "{}{}{}",
-                                        if s.readable { 'R' } else { '-' },
-                                        if s.writable { 'W' } else { '-' },
-                                        if s.executable { 'X' } else { '-' }
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .w(px(200.0))
-                                    .h(px(8.0))
-                                    .rounded(px(2.0))
-                                    .bg(c(theme::BG_BASE))
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(px(200.0 * ratio))
-                                            .bg(c(bar_col)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(48.0))
-                                    .text_color(c(bar_col))
-                                    .child(format!("{:.3}", s.entropy)),
-                            )
-                    })),
-            )
-    }
-
-    fn render_bottom_drawer(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let tab = self.state.bottom_tab;
-        let entity = cx.entity().clone();
-        let scroll = self.state.bottom_scroll.clone();
-
-        let item_count = match tab {
-            BottomTab::AobSearch => self.state.aob_matches.len(),
-            BottomTab::Bookmarks => self.state.annotations.bookmarks.len(),
-            BottomTab::Patches => self.state.annotations.patches.len(),
-            BottomTab::Log => self
-                .state
-                .analysis
-                .as_ref()
-                .map(|a| a.logs.len())
-                .unwrap_or(0),
-        };
-
-        div()
-            .h(px(195.0))
-            .w_full()
-            .bg(c(theme::BG_PANEL))
-            .border_t_1()
-            .border_color(c(theme::BORDER))
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .h(px(28.0))
-                    .px(px(8.0))
-                    .bg(c(theme::BG_SURFACE))
-                    .border_b_1()
-                    .border_color(c(theme::BORDER))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .children(BottomTab::ALL.iter().enumerate().map(|(i, &bt)| {
-                                let active = bt == tab;
-                                div()
-                                    .id(("bot-tab", i))
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(2.0))
-                                    .bg(if active {
-                                        c(theme::ACCENT_DIM)
-                                    } else {
-                                        ca(theme::BG_SURFACE, 0)
-                                    })
-                                    .text_size(px(11.0))
-                                    .text_color(if active {
-                                        c(theme::ACCENT)
-                                    } else {
-                                        c(theme::TEXT_SECONDARY)
-                                    })
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _ev, _w, cx| {
-                                            this.state.bottom_tab = bt;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(bt.label())
-                            })),
-                    )
-                    .when(matches!(tab, BottomTab::AobSearch), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(div().w(px(280.0)).child(self.state.aob_input.render(
-                                    "aob-bar-input",
-                                    window,
-                                    cx,
-                                    |this, w, cx| {
-                                        this.state.aob_input.focus.focus(w);
-                                        cx.notify();
-                                    },
-                                )))
-                                .child(top_btn(
-                                    "aob-run-btn",
-                                    if self.state.aob_scanning { "Scanning..." } else { "Scan" },
-                                    false,
-                                    cx.listener(|this, _ev, _w, cx| {
-                                        let pat = this.state.aob_input.value.clone();
-                                        if !pat.trim().is_empty() {
-                                            this.start_aob_scan(pat, cx);
-                                        }
-                                    }),
-                                )),
-                        )
-                    }),
-            )
-            .child(if item_count == 0 {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(11.5))
-                    .text_color(c(theme::TEXT_MUTED))
-                    .child("No entries")
-                    .into_any_element()
-            } else {
-                uniform_list("bottom-list", item_count, move |range: Range<usize>, _w, cx| {
-                    let mut rows = Vec::with_capacity(range.len());
-                    let ws_ref = entity.read(cx);
-                    let s = &ws_ref.state;
-                    for idx in range {
-                        let e_click = entity.clone();
-                        match s.bottom_tab {
-                            BottomTab::AobSearch => {
-                                let Some(m) = s.aob_matches.get(idx) else {
-                                    continue;
-                                };
-                                let va = m.va;
-                                let bytes_preview: String = m
-                                    .matched_bytes
-                                    .iter()
-                                    .take(12)
-                                    .map(|b| format!("{b:02X}"))
-                                    .collect::<Vec<_>>()
-                                    .join(" ");
-                                let fn_name = m
-                                    .function_va
-                                    .and_then(|fv| s.resolve_name_at_va(fv))
-                                    .unwrap_or_else(|| "-".to_string());
-                                rows.push(
-                                    div()
-                                        .id(("aob-row", idx))
-                                        .h(px(22.0))
-                                        .px(px(10.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(12.0))
-                                        .font_family(theme::FONT_MONO)
-                                        .text_size(px(11.0))
-                                        .cursor_pointer()
-                                        .hover(|st| st.bg(c(theme::BG_HOVER)))
-                                        .on_mouse_down(MouseButton::Left, move |_ev, _w, cx| {
-                                            e_click.update(cx, |this, cx| {
-                                                this.jump_to_va(va, true, cx);
-                                            });
-                                        })
-                                        .child(
-                                            div()
-                                                .text_color(c(theme::SYN_ADDRESS))
-                                                .child(format!("0x{va:08x}")),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(100.0))
-                                                .text_color(c(theme::SYN_STRING))
-                                                .child(m.section.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(180.0))
-                                                .text_color(c(theme::SYN_SYMBOL))
-                                                .child(fn_name),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(c(theme::TEXT_SECONDARY))
-                                                .child(bytes_preview),
-                                        )
-                                        .into_any_element(),
-                                );
-                            }
-                            BottomTab::Bookmarks => {
-                                let Some(&va) = s.annotations.bookmarks.get(idx) else {
-                                    continue;
-                                };
-                                let name = s
-                                    .resolve_name_at_va(va)
-                                    .unwrap_or_else(|| format!("0x{va:08x}"));
-                                let e_del = entity.clone();
-                                rows.push(
-                                    div()
-                                        .id(("bm-row", idx))
-                                        .h(px(22.0))
-                                        .px(px(10.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .font_family(theme::FONT_MONO)
-                                        .text_size(px(11.0))
-                                        .cursor_pointer()
-                                        .hover(|st| st.bg(c(theme::BG_HOVER)))
-                                        .on_mouse_down(MouseButton::Left, move |_ev, _w, cx| {
-                                            e_click.update(cx, |this, cx| {
-                                                this.jump_to_va(va, true, cx);
-                                            });
-                                        })
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(12.0))
-                                                .child(
-                                                    div()
-                                                        .text_color(c(theme::SYN_ADDRESS))
-                                                        .child(format!("0x{va:08x}")),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_color(c(theme::SYN_SYMBOL))
-                                                        .child(name),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("bm-del", idx))
-                                                .px(px(6.0))
-                                                .rounded(px(2.0))
-                                                .bg(c(theme::BG_ELEVATED))
-                                                .text_size(px(10.0))
-                                                .text_color(c(theme::TEXT_MUTED))
-                                                .hover(|st| st.text_color(c(theme::STATUS_ERR)))
-                                                .on_mouse_down(MouseButton::Left, move |_ev, _w, cx| {
-                                                    cx.stop_propagation();
-                                                    e_del.update(cx, |this, cx| {
-                                                        this.toggle_bookmark(va, cx);
-                                                    });
-                                                })
-                                                .child("Remove"),
-                                        )
-                                        .into_any_element(),
-                                );
-                            }
-                            BottomTab::Patches => {
-                                let Some(p) = s.annotations.patches.get(idx) else {
-                                    continue;
-                                };
-                                let va = p.va;
-                                let orig = p
-                                    .original
-                                    .iter()
-                                    .map(|b| format!("{b:02X}"))
-                                    .collect::<Vec<_>>()
-                                    .join(" ");
-                                let pat = p
-                                    .patched
-                                    .iter()
-                                    .map(|b| format!("{b:02X}"))
-                                    .collect::<Vec<_>>()
-                                    .join(" ");
-                                let e_rev = entity.clone();
-                                rows.push(
-                                    div()
-                                        .id(("pat-row", idx))
-                                        .h(px(22.0))
-                                        .px(px(10.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .font_family(theme::FONT_MONO)
-                                        .text_size(px(11.0))
-                                        .cursor_pointer()
-                                        .hover(|st| st.bg(c(theme::BG_HOVER)))
-                                        .on_mouse_down(MouseButton::Left, move |_ev, _w, cx| {
-                                            e_click.update(cx, |this, cx| {
-                                                this.jump_to_va(va, true, cx);
-                                            });
-                                        })
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(12.0))
-                                                .child(
-                                                    div()
-                                                        .text_color(c(theme::SYN_ADDRESS))
-                                                        .child(format!("0x{va:08x}")),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_color(c(theme::STATUS_ERR))
-                                                        .child(orig),
-                                                )
-                                                .child(div().text_color(c(theme::TEXT_MUTED)).child("->"))
-                                                .child(
-                                                    div()
-                                                        .text_color(c(theme::STATUS_OK))
-                                                        .child(pat),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("pat-rev", idx))
-                                                .px(px(6.0))
-                                                .rounded(px(2.0))
-                                                .bg(c(theme::BG_ELEVATED))
-                                                .text_size(px(10.0))
-                                                .text_color(c(theme::STATUS_WARN))
-                                                .hover(|st| st.bg(c(theme::BG_HOVER)))
-                                                .on_mouse_down(MouseButton::Left, move |_ev, _w, cx| {
-                                                    cx.stop_propagation();
-                                                    e_rev.update(cx, |this, cx| {
-                                                        if idx < this.state.annotations.patches.len() {
-                                                            this.state.annotations.patches.remove(idx);
-                                                            this.state.dirty_project = true;
-                                                            this.set_status(
-                                                                format!("Reverted patch @ 0x{va:08x}"),
-                                                                false,
-                                                                cx,
-                                                            );
-                                                        }
-                                                    });
-                                                })
-                                                .child("Revert"),
-                                        )
-                                        .into_any_element(),
-                                );
-                            }
-                            BottomTab::Log => {
-                                let Some(l) = s.analysis.as_ref().and_then(|a| a.logs.get(idx))
-                                else {
-                                    continue;
-                                };
-                                rows.push(
-                                    div()
-                                        .id(("log-row", idx))
-                                        .h(px(20.0))
-                                        .px(px(10.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .font_family(theme::FONT_MONO)
-                                        .text_size(px(10.5))
-                                        .child(
-                                            div()
-                                                .w(px(56.0))
-                                                .text_color(c(theme::TEXT_MUTED))
-                                                .child(format!("+{}ms", l.timestamp_ms)),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(44.0))
-                                                .text_color(c(theme::ACCENT))
-                                                .child(l.level.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(c(theme::TEXT_SECONDARY))
-                                                .child(l.message.clone()),
-                                        )
-                                        .into_any_element(),
-                                );
-                            }
-                        }
-                    }
-                    rows
-                })
-                .track_scroll(scroll)
-                .flex_1()
-                .w_full()
-                .into_any_element()
-            })
-    }
-
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::p();
         let va = self.state.current_va;
         let (off_str, sec_str, arch_str) = if let Some(a) = &self.state.analysis {
             let off = a
@@ -1977,163 +2606,122 @@ impl VoidWorkspace {
             ("-".to_string(), "-".to_string(), "-".to_string())
         };
 
-        let status_msg = self
-            .state
-            .status_banner
-            .as_ref()
-            .map(|(m, err)| (m.clone(), *err))
-            .unwrap_or_else(|| ("Ready  |  Ctrl+K Command Palette".to_string(), false));
+        let status_msg = if let Some((pct, msg)) = &self.state.export_progress {
+            (format!("{msg} ({:.0}%)", (pct * 100.0).clamp(0.0, 100.0)), false)
+        } else {
+            self.state
+                .status_banner
+                .as_ref()
+                .map(|(m, err)| (m.clone(), *err))
+                .unwrap_or_else(|| {
+                    (
+                        "G:GoTo  X:XREFs  N:Rename  Y:Type  Tab:C/ASM  Space:CFG  Ctrl+P:Commands"
+                            .to_string(),
+                        false,
+                    )
+                })
+        };
 
         div()
-            .h(px(26.0))
+            .h(px(23.0))
+            .flex_shrink_0()
             .w_full()
             .px(px(10.0))
-            .bg(c(theme::BG_SURFACE))
+            .bg(c(t.bg_surface))
             .border_t_1()
-            .border_color(c(theme::BORDER))
+            .border_color(c(t.border))
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(12.0))
             .font_family(theme::FONT_MONO)
-            .text_size(px(10.5))
+            .text_size(px(10.0))
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(top_btn(
-                        "nav-back",
-                        "<",
-                        false,
-                        cx.listener(|this, _ev, _w, cx| this.nav_back(cx)),
-                    ))
-                    .child(top_btn(
-                        "nav-fwd",
-                        ">",
-                        false,
-                        cx.listener(|this, _ev, _w, cx| this.nav_forward(cx)),
-                    ))
+                    .child(div().text_color(c(t.accent)).child(format!("VA 0x{va:08X}")))
                     .child(
                         div()
-                            .text_color(c(theme::ACCENT))
-                            .child(format!("VA 0x{va:08X}")),
-                    )
-                    .child(
-                        div()
-                            .text_color(c(theme::TEXT_MUTED))
+                            .text_color(c(t.text_muted))
                             .child(format!("OFF {off_str}")),
                     )
+                    .child(div().text_color(c(t.syn_string)).child(sec_str))
+                    .child(div().text_color(c(t.text_secondary)).child(arch_str))
                     .child(
                         div()
-                            .text_color(c(theme::SYN_STRING))
-                            .child(sec_str),
-                    )
-                    .child(
-                        div()
-                            .text_color(c(theme::TEXT_SECONDARY))
-                            .child(arch_str),
+                            .id("sb-theme-cycle")
+                            .px(px(5.0))
+                            .rounded(px(2.0))
+                            .bg(c(t.bg_elevated))
+                            .text_size(px(9.5))
+                            .text_color(c(t.text_muted))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(c(t.text_primary)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    let next = match this.state.theme {
+                                        ThemeId::Carbon => ThemeId::IdaDark,
+                                        ThemeId::IdaDark => ThemeId::BinjaCharcoal,
+                                        ThemeId::BinjaCharcoal => ThemeId::Carbon,
+                                    };
+                                    this.set_theme(next, cx);
+                                }),
+                            )
+                            .child(self.state.theme.label()),
                     ),
             )
             .child(
                 div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
                     .text_color(if status_msg.1 {
-                        c(theme::STATUS_ERR)
+                        c(t.status_err)
                     } else {
-                        c(theme::TEXT_SECONDARY)
+                        c(t.text_secondary)
                     })
                     .child(status_msg.0),
             )
     }
 }
 
-fn top_btn(
+fn tb_btn(
     id: &'static str,
     label: &'static str,
     active: bool,
+    enabled: bool,
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let t = theme::p();
     div()
         .id(id)
         .flex_shrink_0()
-        .px(px(6.0))
-        .py(px(3.0))
-        .rounded(px(3.0))
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(2.0))
         .bg(if active {
-            c(theme::ACCENT_DIM)
+            c(t.accent_dim)
         } else {
-            c(theme::BG_ELEVATED)
+            c(t.bg_elevated)
         })
         .border_1()
-        .border_color(if active {
-            c(theme::ACCENT)
+        .border_color(if active { c(t.accent) } else { c(t.border) })
+        .font_family(theme::FONT_MONO)
+        .text_size(px(10.0))
+        .text_color(if !enabled {
+            c(t.text_muted)
+        } else if active {
+            c(t.accent)
         } else {
-            c(theme::BORDER)
-        })
-        .text_size(px(11.0))
-        .text_color(if active {
-            c(theme::ACCENT)
-        } else {
-            c(theme::TEXT_PRIMARY)
+            c(t.text_primary)
         })
         .cursor_pointer()
-        .hover(|s| s.bg(c(theme::BG_HOVER)))
+        .hover(|s| s.bg(c(t.bg_hover)))
         .on_mouse_down(MouseButton::Left, on_click)
         .child(label)
 }
-
-fn meta_kv(k: &'static str, v: &str) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .child(
-            div()
-                .font_family(theme::FONT_MONO)
-                .text_size(px(9.5))
-                .text_color(c(theme::TEXT_MUTED))
-                .child(k),
-        )
-        .child(
-            div()
-                .font_family(theme::FONT_MONO)
-                .text_size(px(11.5))
-                .text_color(c(theme::TEXT_PRIMARY))
-                .child(v.to_string()),
-        )
-}
-
-fn mitigation_badge(name: &'static str, enabled: bool) -> impl IntoElement {
-    let col = if enabled {
-        theme::STATUS_OK
-    } else {
-        theme::TEXT_MUTED
-    };
-    div()
-        .px(px(7.0))
-        .py(px(2.0))
-        .rounded(px(3.0))
-        .bg(ca(col, if enabled { 0x22 } else { 0x12 }))
-        .border_1()
-        .border_color(ca(col, 0x55))
-        .font_family(theme::FONT_MONO)
-        .text_size(px(10.0))
-        .text_color(c(col))
-        .child(format!("{name}: {}", if enabled { "ON" } else { "OFF" }))
-}
-
-fn format_bytes(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-trait DivWhen: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-}
-impl DivWhen for gpui::Div {}

@@ -1,14 +1,13 @@
 use crate::core::types::{Architecture, InsnKind, Instruction, MemOperand};
 use iced_x86::{
     Decoder as X86Decoder, DecoderOptions, FlowControl, Formatter, IntelFormatter,
-    Instruction as X86Insn, Mnemonic, OpKind,
+    Instruction as X86Insn, Mnemonic, OpKind, Register,
 };
 use rustc_hash::FxHashMap;
-use yaxpeax_arch::{Arch, Decoder, U8Reader};
-use yaxpeax_arm::armv7::{ARMv7, InstDecoder as Arm32Decoder};
+use yaxpeax_arch::{Decoder, LengthedInstruction, U8Reader};
+use yaxpeax_arm::armv7::InstDecoder as Arm32Decoder;
 use yaxpeax_arm::armv8::a64::{
     InstDecoder as A64Decoder, Instruction as A64Insn, Opcode as A64Op, Operand as A64Operand,
-    ARMv8,
 };
 
 pub fn disassemble_range(
@@ -17,11 +16,24 @@ pub fn disassemble_range(
     base_va: u64,
     symbol_map: Option<&FxHashMap<u64, String>>,
 ) -> Vec<Instruction> {
+    disassemble_range_fast(arch, bytes, base_va, symbol_map, true)
+}
+
+/// Disassembles a byte slice; when `collect_regs` is false, skips per-instruction
+/// `Vec<String>` register allocations (eliminating tens of millions of heap allocs on
+/// 45MB+ binaries like libil2cpp.so).
+pub fn disassemble_range_fast(
+    arch: &Architecture,
+    bytes: &[u8],
+    base_va: u64,
+    symbol_map: Option<&FxHashMap<u64, String>>,
+    collect_regs: bool,
+) -> Vec<Instruction> {
     match arch {
-        Architecture::AArch64 => disasm_aarch64(bytes, base_va, symbol_map),
-        Architecture::X86_64 => disasm_x86(bytes, base_va, 64, symbol_map),
-        Architecture::X86 => disasm_x86(bytes, base_va, 32, symbol_map),
-        Architecture::Arm32 => disasm_arm32(bytes, base_va),
+        Architecture::AArch64 => disasm_aarch64(bytes, base_va, symbol_map, collect_regs),
+        Architecture::X86_64 => disasm_x86(bytes, base_va, 64, symbol_map, collect_regs),
+        Architecture::X86 => disasm_x86(bytes, base_va, 32, symbol_map, collect_regs),
+        Architecture::Arm32 => disasm_arm32(bytes, base_va, symbol_map),
         Architecture::Unknown(_) => Vec::new(),
     }
 }
@@ -119,54 +131,283 @@ fn classify_a64(op: A64Op) -> InsnKind {
         | A64Op::MOVN
         | A64Op::MOVK
         | A64Op::ADR
-        | A64Op::ADRP => InsnKind::Arithmetic,
+        | A64Op::ADRP
+        | A64Op::SBFM
+        | A64Op::UBFM
+        | A64Op::BFM
+        | A64Op::CSEL
+        | A64Op::CSINC
+        | A64Op::CSINV
+        | A64Op::CSNEG => InsnKind::Arithmetic,
         _ => InsnKind::Normal,
     }
 }
 
-fn extract_a64_mem_operand(insn: &A64Insn) -> Option<MemOperand> {
+fn a64_mem_size_bytes(op: A64Op, operands_text: &str) -> u8 {
+    match op {
+        A64Op::LDRB | A64Op::STRB | A64Op::LDURB | A64Op::STURB | A64Op::LDRSB | A64Op::LDURSB => 1,
+        A64Op::LDRH | A64Op::STRH | A64Op::LDURH | A64Op::STURH | A64Op::LDRSH | A64Op::LDURSH => 2,
+        A64Op::LDRSW | A64Op::LDURSW | A64Op::LDPSW => 4,
+        A64Op::LDP | A64Op::STP => {
+            let first = operands_text.split(',').next().unwrap_or("").trim();
+            if first.starts_with('q') {
+                32
+            } else if first.starts_with('w') || first.starts_with('s') {
+                8
+            } else {
+                16
+            }
+        }
+        _ => {
+            let first = operands_text.split(',').next().unwrap_or("").trim();
+            if first.starts_with('q') {
+                16
+            } else if first.starts_with('w') || first.starts_with('s') {
+                4
+            } else if first.starts_with('h') {
+                2
+            } else if first.starts_with('b') {
+                1
+            } else {
+                8
+            }
+        }
+    }
+}
+
+fn parse_signed_hex_or_dec(tok: &str) -> Option<i64> {
+    let t = tok.trim().trim_start_matches('#').trim();
+    if let Some(neg) = t.strip_prefix('-') {
+        return parse_signed_hex_or_dec(neg).map(|v| -v);
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        i64::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<i64>().ok()
+    }
+}
+
+fn parse_bracket_mem_operand(operands: &str, size_bytes: u8) -> Option<MemOperand> {
+    let lb = operands.find('[')?;
+    let rb = operands[lb..].find(']')? + lb;
+    let inner = &operands[lb + 1..rb];
+    let parts: Vec<&str> = inner.split(',').map(|p| p.trim()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let base = Some(parts[0].to_string());
+    let mut index = None;
+    let mut scale = 1i64;
+    let mut disp = 0i64;
+
+    if parts.len() >= 2 {
+        if let Some(d) = parse_signed_hex_or_dec(parts[1]) {
+            disp = d;
+        } else {
+            index = Some(parts[1].to_string());
+            if parts.len() >= 3 {
+                if let Some(rest) = parts[2].strip_prefix("lsl").or_else(|| parts[2].strip_prefix("LSL")) {
+                    if let Some(sh) = parse_signed_hex_or_dec(rest) {
+                        if (0..=4).contains(&sh) {
+                            scale = 1i64 << sh;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Check post-index offset `[sp], #0x20`
+    let after = operands[rb + 1..].trim();
+    if disp == 0 {
+        if let Some(post) = after.strip_prefix(',') {
+            if let Some(d) = parse_signed_hex_or_dec(post.trim()) {
+                disp = d;
+            }
+        }
+    }
+    Some(MemOperand {
+        base,
+        index,
+        scale,
+        disp,
+        size_bytes,
+    })
+}
+
+fn extract_a64_mem_operand(insn: &A64Insn, operands_text: &str) -> Option<Box<MemOperand>> {
+    let sz = a64_mem_size_bytes(insn.opcode, operands_text);
     for op in &insn.operands {
         match *op {
             A64Operand::RegPreIndex(base, off, _) => {
-                return Some(MemOperand {
+                return Some(Box::new(MemOperand {
                     base: Some(a64_reg_name(base, true, true)),
                     index: None,
                     scale: 1,
                     disp: i64::from(off),
-                    size_bytes: 8,
-                });
+                    size_bytes: sz,
+                }));
             }
             A64Operand::RegPostIndex(base, off) => {
-                return Some(MemOperand {
+                return Some(Box::new(MemOperand {
                     base: Some(a64_reg_name(base, true, true)),
                     index: None,
                     scale: 1,
                     disp: i64::from(off),
-                    size_bytes: 8,
-                });
+                    size_bytes: sz,
+                }));
             }
             A64Operand::RegRegOffset(base, idx, _, _, shift) => {
-                return Some(MemOperand {
+                return Some(Box::new(MemOperand {
                     base: Some(a64_reg_name(base, true, true)),
                     index: Some(a64_reg_name(idx, true, false)),
                     scale: 1i64 << shift,
                     disp: 0,
-                    size_bytes: 8,
-                });
+                    size_bytes: sz,
+                }));
             }
             _ => {}
         }
     }
+    if operands_text.contains('[') {
+        return parse_bracket_mem_operand(operands_text, sz).map(Box::new);
+    }
     None
+}
+
+fn replace_pc_relative_token(operands: &str, replacement: &str) -> String {
+    // Replaces yaxpeax's `$+0x...` / `$-0x...` / `$` token cleanly while preserving preceding operands (e.g. `x0, $+0x2c`)
+    if let Some(pos) = operands.find('$') {
+        let end = operands[pos..]
+            .find(|c: char| c == ',' || c.is_whitespace())
+            .map(|rel| pos + rel)
+            .unwrap_or(operands.len());
+        let cap = operands.len().saturating_sub(end - pos) + replacement.len();
+        let mut out = String::with_capacity(cap);
+        out.push_str(&operands[..pos]);
+        out.push_str(replacement);
+        out.push_str(&operands[end..]);
+        out
+    } else {
+        operands.to_string()
+    }
+}
+
+fn is_a64_reg_tok(tok: &str) -> bool {
+    let t = tok.trim();
+    if matches!(t, "sp" | "wsp" | "xzr" | "wzr" | "lr" | "fp") {
+        return true;
+    }
+    if t.len() >= 2 {
+        let first = t.as_bytes()[0];
+        if matches!(first, b'x' | b'w' | b'v' | b'q' | b'd' | b's' | b'h' | b'b') {
+            return t[1..].bytes().all(|c| c.is_ascii_digit());
+        }
+    }
+    false
+}
+
+fn analyze_a64_regs_and_delta(
+    mnemonic: &str,
+    operands: &str,
+    kind: InsnKind,
+    collect_regs: bool,
+) -> (Vec<String>, Vec<String>, Option<i64>, i32) {
+    let mut regs_read = Vec::new();
+    let mut regs_written = Vec::new();
+    let mut immediate = None;
+    let mut stack_delta = 0i32;
+
+    // Extract first immediate `#...`
+    for part in operands.split(|c: char| c == ',' || c == '[' || c == ']') {
+        let p = part.trim();
+        if p.starts_with('#') {
+            if let Some(v) = parse_signed_hex_or_dec(p) {
+                immediate = Some(v);
+                break;
+            }
+        }
+    }
+
+    // Stack delta estimation for SP adjustments & pre/post-indexed sp loads/stores
+    if mnemonic == "sub" && operands.starts_with("sp, sp,") {
+        if let Some(imm) = immediate {
+            stack_delta = -(imm as i32);
+        }
+    } else if mnemonic == "add" && operands.starts_with("sp, sp,") {
+        if let Some(imm) = immediate {
+            stack_delta = imm as i32;
+        }
+    } else if operands.contains("[sp,") && operands.contains("]!") {
+        if let Some(mem) = parse_bracket_mem_operand(operands, 8) {
+            stack_delta = mem.disp as i32;
+        }
+    } else if operands.contains("[sp],") {
+        if let Some(mem) = parse_bracket_mem_operand(operands, 8) {
+            stack_delta = mem.disp as i32;
+        }
+    }
+
+    if !collect_regs {
+        return (regs_read, regs_written, immediate, stack_delta);
+    }
+
+    // Collect register operands
+    let is_store = mnemonic.starts_with("st");
+    let is_pair_load = mnemonic.starts_with("ldp");
+    let is_read_only = is_store
+        || matches!(
+            mnemonic,
+            "cmp" | "cmn" | "tst" | "ccmp" | "ccmn" | "cbz" | "cbnz" | "tbz" | "tbnz" | "br" | "blr" | "ret"
+        )
+        || matches!(kind, InsnKind::Branch | InsnKind::CondBranch);
+
+    let raw_parts: Vec<&str> = operands.split(',').collect();
+    for (idx, raw) in raw_parts.iter().enumerate() {
+        let cleaned = raw
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches('!')
+            .trim_end_matches(']')
+            .trim();
+        let tok = cleaned.split_whitespace().next().unwrap_or("");
+        if !is_a64_reg_tok(tok) {
+            continue;
+        }
+        let is_dst = if is_read_only {
+            false
+        } else if is_pair_load {
+            idx == 0 || idx == 1
+        } else {
+            idx == 0
+        };
+        if is_dst {
+            if !regs_written.iter().any(|r| r == tok) {
+                regs_written.push(tok.to_string());
+            }
+        } else if !regs_read.iter().any(|r| r == tok) {
+            regs_read.push(tok.to_string());
+        }
+    }
+    // Pre/post-indexed writeback modifies base register too
+    if operands.contains("]!") || operands.contains("],") {
+        if let Some(mem) = parse_bracket_mem_operand(operands, 8) {
+            if let Some(base) = mem.base {
+                if !regs_written.iter().any(|r| r == &base) {
+                    regs_written.push(base);
+                }
+            }
+        }
+    }
+
+    (regs_read, regs_written, immediate, stack_delta)
 }
 
 fn disasm_aarch64(
     bytes: &[u8],
     base_va: u64,
     symbol_map: Option<&FxHashMap<u64, String>>,
+    collect_regs: bool,
 ) -> Vec<Instruction> {
-    let decoder = <ARMv8 as Arch>::Decoder::default();
-    let _ = &decoder;
     let decoder = A64Decoder::default();
     let mut out = Vec::with_capacity(bytes.len() / 4);
     let mut off = 0usize;
@@ -178,6 +419,19 @@ fn disasm_aarch64(
         match decoder.decode(&mut reader) {
             Ok(insn) => {
                 let kind = classify_a64(insn.opcode);
+                let is_indirect = matches!(
+                    insn.opcode,
+                    A64Op::BR
+                        | A64Op::BLR
+                        | A64Op::BRAA
+                        | A64Op::BRAB
+                        | A64Op::BRAAZ
+                        | A64Op::BRABZ
+                        | A64Op::BLRAA
+                        | A64Op::BLRAB
+                        | A64Op::BLRAAZ
+                        | A64Op::BLRABZ
+                );
                 let mut branch_target = None;
                 let mut mem_ref = None;
 
@@ -201,20 +455,57 @@ fn disasm_aarch64(
                 }
 
                 let text = format!("{insn}");
-                let (mnemonic, operands) = match text.split_once(' ') {
+                let (mnemonic, raw_operands) = match text.split_once(' ') {
                     Some((m, rest)) => (m.to_string(), rest.trim().to_string()),
                     None => (text, String::new()),
                 };
                 let kind = if mnemonic == "nop" { InsnKind::Nop } else { kind };
+                let mem_operand = if collect_regs {
+                    extract_a64_mem_operand(&insn, &raw_operands)
+                } else if raw_operands.contains("[sp") || raw_operands.contains("[x29") {
+                    extract_a64_mem_operand(&insn, &raw_operands)
+                } else {
+                    None
+                };
 
-                let target_for_comment = branch_target.or(mem_ref);
-                let comment = target_for_comment.and_then(|t| {
-                    if let Some(sym) = symbol_map.and_then(|m| m.get(&t)) {
-                        Some(format!("0x{:x} ({sym})", t))
+                // Format IDA-style clean operands (replace raw `$+0x...` with target label/hex)
+                let resolved_target_name = branch_target
+                    .or(mem_ref)
+                    .and_then(|t| symbol_map.and_then(|m| m.get(&t)).cloned());
+
+                let operands = if let Some(t) = branch_target {
+                    let target_str = if let Some(ref sym) = resolved_target_name {
+                        sym.clone()
+                    } else if kind == InsnKind::Call {
+                        format!("sub_{:X}", t)
                     } else {
-                        Some(format!("0x{:x}", t))
-                    }
-                });
+                        format!("loc_{:X}", t)
+                    };
+                    replace_pc_relative_token(&raw_operands, &target_str)
+                } else if let Some(m) = mem_ref {
+                    let target_str = if insn.opcode == A64Op::ADRP {
+                        format!("#0x{:x}", m)
+                    } else if let Some(ref sym) = resolved_target_name {
+                        sym.clone()
+                    } else {
+                        format!("0x{:x}", m)
+                    };
+                    replace_pc_relative_token(&raw_operands, &target_str)
+                } else {
+                    raw_operands
+                };
+
+                let (regs_read, regs_written, immediate, stack_delta) =
+                    analyze_a64_regs_and_delta(&mnemonic, &operands, kind, collect_regs);
+
+                // Do NOT emit redundant raw hex comment on branches when operands already show target
+                let comment = if branch_target.is_some() {
+                    None
+                } else if insn.opcode != A64Op::ADRP {
+                    resolved_target_name.clone()
+                } else {
+                    None
+                };
 
                 out.push(Instruction {
                     va,
@@ -224,8 +515,14 @@ fn disasm_aarch64(
                     kind,
                     branch_target,
                     mem_ref,
-                    mem_operand: extract_a64_mem_operand(&insn),
+                    mem_operand,
                     comment,
+                    stack_delta,
+                    regs_read,
+                    regs_written,
+                    immediate,
+                    is_indirect,
+                    resolved_target_name,
                 });
             }
             Err(_) => {
@@ -240,6 +537,12 @@ fn disasm_aarch64(
                     mem_ref: None,
                     mem_operand: None,
                     comment: None,
+                    stack_delta: 0,
+                    regs_read: Vec::new(),
+                    regs_written: Vec::new(),
+                    immediate: Some(i64::from(word)),
+                    is_indirect: false,
+                    resolved_target_name: None,
                 });
             }
         }
@@ -249,11 +552,230 @@ fn disasm_aarch64(
     out
 }
 
+fn classify_x86_mnemonic(insn: &X86Insn) -> InsnKind {
+    match insn.flow_control() {
+        FlowControl::Call | FlowControl::IndirectCall => return InsnKind::Call,
+        FlowControl::UnconditionalBranch | FlowControl::IndirectBranch => return InsnKind::Branch,
+        FlowControl::ConditionalBranch => return InsnKind::CondBranch,
+        FlowControl::Return => return InsnKind::Return,
+        FlowControl::Interrupt => return InsnKind::System,
+        _ => {}
+    }
+
+    match insn.mnemonic() {
+        Mnemonic::Nop | Mnemonic::Fnop | Mnemonic::Endbr64 | Mnemonic::Endbr32 => InsnKind::Nop,
+        Mnemonic::Syscall
+        | Mnemonic::Sysenter
+        | Mnemonic::Sysexit
+        | Mnemonic::Sysret
+        | Mnemonic::Int
+        | Mnemonic::Int3
+        | Mnemonic::Int1
+        | Mnemonic::Ud0
+        | Mnemonic::Ud1
+        | Mnemonic::Ud2
+        | Mnemonic::Hlt
+        | Mnemonic::Cpuid
+        | Mnemonic::Rdtsc
+        | Mnemonic::Rdtscp
+        | Mnemonic::Cli
+        | Mnemonic::Sti
+        | Mnemonic::In
+        | Mnemonic::Out => InsnKind::System,
+        Mnemonic::Mov
+        | Mnemonic::Movzx
+        | Mnemonic::Movsx
+        | Mnemonic::Movsxd
+        | Mnemonic::Lea
+        | Mnemonic::Push
+        | Mnemonic::Pop
+        | Mnemonic::Pusha
+        | Mnemonic::Popa
+        | Mnemonic::Pushf
+        | Mnemonic::Popf
+        | Mnemonic::Xchg
+        | Mnemonic::Cmpxchg
+        | Mnemonic::Cmpxchg8b
+        | Mnemonic::Cmpxchg16b
+        | Mnemonic::Movaps
+        | Mnemonic::Movups
+        | Mnemonic::Movapd
+        | Mnemonic::Movupd
+        | Mnemonic::Movdqa
+        | Mnemonic::Movdqu
+        | Mnemonic::Movss
+        | Mnemonic::Movsd
+        | Mnemonic::Movq
+        | Mnemonic::Movd
+        | Mnemonic::Vmovaps
+        | Mnemonic::Vmovups
+        | Mnemonic::Vmovdqa
+        | Mnemonic::Vmovdqu
+        | Mnemonic::Vmovss
+        | Mnemonic::Vmovsd
+        | Mnemonic::Movsb
+        | Mnemonic::Movsw
+        | Mnemonic::Movsq
+        | Mnemonic::Stosb
+        | Mnemonic::Stosw
+        | Mnemonic::Stosd
+        | Mnemonic::Stosq
+        | Mnemonic::Lodsb
+        | Mnemonic::Lodsw
+        | Mnemonic::Lodsd
+        | Mnemonic::Lodsq
+        | Mnemonic::Cmove
+        | Mnemonic::Cmovne
+        | Mnemonic::Cmovl
+        | Mnemonic::Cmovle
+        | Mnemonic::Cmovg
+        | Mnemonic::Cmovge
+        | Mnemonic::Cmovb
+        | Mnemonic::Cmovbe
+        | Mnemonic::Cmova
+        | Mnemonic::Cmovae
+        | Mnemonic::Cmovs
+        | Mnemonic::Cmovns
+        | Mnemonic::Sete
+        | Mnemonic::Setne
+        | Mnemonic::Setl
+        | Mnemonic::Setle
+        | Mnemonic::Setg
+        | Mnemonic::Setge
+        | Mnemonic::Setb
+        | Mnemonic::Setbe
+        | Mnemonic::Seta
+        | Mnemonic::Setae
+        | Mnemonic::Sets
+        | Mnemonic::Setns
+        | Mnemonic::Bswap => InsnKind::DataTransfer,
+        Mnemonic::Add
+        | Mnemonic::Sub
+        | Mnemonic::Adc
+        | Mnemonic::Sbb
+        | Mnemonic::Inc
+        | Mnemonic::Dec
+        | Mnemonic::Neg
+        | Mnemonic::Mul
+        | Mnemonic::Imul
+        | Mnemonic::Div
+        | Mnemonic::Idiv
+        | Mnemonic::And
+        | Mnemonic::Or
+        | Mnemonic::Xor
+        | Mnemonic::Not
+        | Mnemonic::Shl
+        | Mnemonic::Shr
+        | Mnemonic::Sar
+        | Mnemonic::Sal
+        | Mnemonic::Rol
+        | Mnemonic::Ror
+        | Mnemonic::Shld
+        | Mnemonic::Shrd
+        | Mnemonic::Cmp
+        | Mnemonic::Test
+        | Mnemonic::Bt
+        | Mnemonic::Bts
+        | Mnemonic::Btr
+        | Mnemonic::Btc
+        | Mnemonic::Bsf
+        | Mnemonic::Bsr
+        | Mnemonic::Lzcnt
+        | Mnemonic::Tzcnt
+        | Mnemonic::Popcnt
+        | Mnemonic::Cdq
+        | Mnemonic::Cdqe
+        | Mnemonic::Cqo
+        | Mnemonic::Cwde
+        | Mnemonic::Cbw
+        | Mnemonic::Addss
+        | Mnemonic::Subss
+        | Mnemonic::Mulss
+        | Mnemonic::Divss
+        | Mnemonic::Addsd
+        | Mnemonic::Subsd
+        | Mnemonic::Mulsd
+        | Mnemonic::Divsd
+        | Mnemonic::Xorps
+        | Mnemonic::Xorpd
+        | Mnemonic::Pxor
+        | Mnemonic::Vxorps
+        | Mnemonic::Vxorpd
+        | Mnemonic::Vpxor
+        | Mnemonic::Comiss
+        | Mnemonic::Comisd
+        | Mnemonic::Ucomiss
+        | Mnemonic::Ucomisd
+        | Mnemonic::Xadd => InsnKind::Arithmetic,
+        _ => InsnKind::Normal,
+    }
+}
+
+fn x86_reg_name(reg: Register) -> String {
+    format!("{:?}", reg).to_ascii_lowercase()
+}
+
+fn x86_immediate(insn: &X86Insn) -> Option<i64> {
+    for i in 0..insn.op_count() {
+        match insn.op_kind(i) {
+            OpKind::Immediate8 => return Some(i64::from(insn.immediate8())),
+            OpKind::Immediate8_2nd => return Some(i64::from(insn.immediate8_2nd())),
+            OpKind::Immediate16 => return Some(i64::from(insn.immediate16())),
+            OpKind::Immediate32 => return Some(i64::from(insn.immediate32())),
+            OpKind::Immediate64 => return Some(insn.immediate64() as i64),
+            OpKind::Immediate8to16 => return Some(i64::from(insn.immediate8to16())),
+            OpKind::Immediate8to32 => return Some(i64::from(insn.immediate8to32())),
+            OpKind::Immediate8to64 => return Some(insn.immediate8to64()),
+            OpKind::Immediate32to64 => return Some(insn.immediate32to64()),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn x86_stack_delta(insn: &X86Insn, ptr_sz: i32) -> i32 {
+    match insn.mnemonic() {
+        Mnemonic::Push => -ptr_sz,
+        Mnemonic::Pop => ptr_sz,
+        Mnemonic::Sub => {
+            if insn.op_count() >= 2
+                && insn.op_kind(0) == OpKind::Register
+                && matches!(insn.op0_register(), Register::RSP | Register::ESP)
+            {
+                if let Some(imm) = x86_immediate(insn) {
+                    return -(imm as i32);
+                }
+            }
+            0
+        }
+        Mnemonic::Add => {
+            if insn.op_count() >= 2
+                && insn.op_kind(0) == OpKind::Register
+                && matches!(insn.op0_register(), Register::RSP | Register::ESP)
+            {
+                if let Some(imm) = x86_immediate(insn) {
+                    return imm as i32;
+                }
+            }
+            0
+        }
+        Mnemonic::Ret => {
+            if insn.op_count() >= 1 {
+                x86_immediate(insn).unwrap_or(0) as i32
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
 fn disasm_x86(
     bytes: &[u8],
     base_va: u64,
     bitness: u32,
     symbol_map: Option<&FxHashMap<u64, String>>,
+    collect_regs: bool,
 ) -> Vec<Instruction> {
     let mut decoder = X86Decoder::with_ip(bitness, bytes, base_va, DecoderOptions::NONE);
     let mut formatter = IntelFormatter::new();
@@ -261,6 +783,7 @@ fn disasm_x86(
     formatter.options_mut().set_hex_suffix("");
     formatter.options_mut().set_space_after_operand_separator(true);
 
+    let ptr_sz = if bitness == 64 { 8 } else { 4 };
     let mut out = Vec::with_capacity(bytes.len() / 3);
     let mut insn = X86Insn::default();
     let mut formatted = String::new();
@@ -287,74 +810,166 @@ fn disasm_x86(
                 mem_ref: None,
                 mem_operand: None,
                 comment: None,
+                stack_delta: 0,
+                regs_read: Vec::new(),
+                regs_written: Vec::new(),
+                immediate: raw.first().map(|&b| i64::from(b)),
+                is_indirect: false,
+                resolved_target_name: None,
             });
             continue;
         }
 
         formatted.clear();
         formatter.format(&insn, &mut formatted);
-        let (mnemonic, operands) = match formatted.split_once(' ') {
+        let (mnemonic, raw_operands) = match formatted.split_once(' ') {
             Some((m, rest)) => (m.to_string(), rest.trim().to_string()),
             None => (formatted.clone(), String::new()),
         };
 
-        let (kind, branch_target) = match insn.flow_control() {
-            FlowControl::Call | FlowControl::IndirectCall => {
-                let t = if insn.op0_kind() == OpKind::NearBranch64
-                    || insn.op0_kind() == OpKind::NearBranch32
-                    || insn.op0_kind() == OpKind::NearBranch16
-                {
-                    Some(insn.near_branch_target())
-                } else {
-                    None
-                };
-                (InsnKind::Call, t)
+        let kind = classify_x86_mnemonic(&insn);
+        let is_indirect = matches!(
+            insn.flow_control(),
+            FlowControl::IndirectCall | FlowControl::IndirectBranch
+        );
+        let branch_target = match insn.flow_control() {
+            FlowControl::Call
+            | FlowControl::UnconditionalBranch
+            | FlowControl::ConditionalBranch
+                if matches!(
+                    insn.op0_kind(),
+                    OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16
+                ) =>
+            {
+                Some(insn.near_branch_target())
             }
-            FlowControl::UnconditionalBranch | FlowControl::IndirectBranch => {
-                let t = if insn.op0_kind() == OpKind::NearBranch64
-                    || insn.op0_kind() == OpKind::NearBranch32
-                    || insn.op0_kind() == OpKind::NearBranch16
-                {
-                    Some(insn.near_branch_target())
-                } else {
-                    None
-                };
-                (InsnKind::Branch, t)
-            }
-            FlowControl::ConditionalBranch => (InsnKind::CondBranch, Some(insn.near_branch_target())),
-            FlowControl::Return => (InsnKind::Return, None),
-            _ if insn.mnemonic() == Mnemonic::Nop => (InsnKind::Nop, None),
-            FlowControl::Interrupt => (InsnKind::System, None),
-            _ => (InsnKind::Normal, None),
-        };
-
-        let mem_ref = if insn.is_ip_rel_memory_operand() {
-            Some(insn.ip_rel_memory_address())
-        } else {
-            None
+            _ => None,
         };
 
         let mem_operand = (0..insn.op_count())
             .find(|&i| insn.op_kind(i) == OpKind::Memory)
-            .map(|_| MemOperand {
-                base: if insn.memory_base() != iced_x86::Register::None {
-                    Some(format!("{:?}", insn.memory_base()).to_lowercase())
-                } else {
-                    None
-                },
-                index: if insn.memory_index() != iced_x86::Register::None {
-                    Some(format!("{:?}", insn.memory_index()).to_lowercase())
-                } else {
-                    None
-                },
-                scale: i64::from(insn.memory_index_scale()),
-                disp: insn.memory_displacement64() as i64,
-                size_bytes: insn.memory_size().size() as u8,
+            .map(|_| {
+                Box::new(MemOperand {
+                    base: if insn.memory_base() != Register::None {
+                        Some(x86_reg_name(insn.memory_base()))
+                    } else {
+                        None
+                    },
+                    index: if insn.memory_index() != Register::None {
+                        Some(x86_reg_name(insn.memory_index()))
+                    } else {
+                        None
+                    },
+                    scale: i64::from(insn.memory_index_scale()),
+                    disp: insn.memory_displacement64() as i64,
+                    size_bytes: insn.memory_size().size() as u8,
+                })
             });
 
-        let comment = branch_target
+        // RIP-relative OR x86 absolute direct memory reference `[0x408010]`
+        let mem_ref = if insn.is_ip_rel_memory_operand() {
+            Some(insn.ip_rel_memory_address())
+        } else if let Some(ref m) = mem_operand {
+            if m.base.is_none() && m.index.is_none() && m.disp > 0x1000 {
+                Some(m.disp as u64)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let immediate = x86_immediate(&insn);
+        let stack_delta = x86_stack_delta(&insn, ptr_sz);
+
+        // Extract read/written registers (skipped in fast bulk analysis mode)
+        let mut regs_read = Vec::new();
+        let mut regs_written = Vec::new();
+        if collect_regs {
+            let is_read_only_op0 = matches!(
+                insn.mnemonic(),
+                Mnemonic::Cmp
+                    | Mnemonic::Test
+                    | Mnemonic::Push
+                    | Mnemonic::Call
+                    | Mnemonic::Jmp
+                    | Mnemonic::Bt
+                    | Mnemonic::Comiss
+                    | Mnemonic::Comisd
+                    | Mnemonic::Ucomiss
+                    | Mnemonic::Ucomisd
+            );
+            let is_rmw_op0 = matches!(
+                insn.mnemonic(),
+                Mnemonic::Add
+                    | Mnemonic::Sub
+                    | Mnemonic::Adc
+                    | Mnemonic::Sbb
+                    | Mnemonic::And
+                    | Mnemonic::Or
+                    | Mnemonic::Xor
+                    | Mnemonic::Shl
+                    | Mnemonic::Shr
+                    | Mnemonic::Sar
+                    | Mnemonic::Rol
+                    | Mnemonic::Ror
+                    | Mnemonic::Inc
+                    | Mnemonic::Dec
+                    | Mnemonic::Neg
+                    | Mnemonic::Not
+            );
+
+            for i in 0..insn.op_count() {
+                if insn.op_kind(i) == OpKind::Register {
+                    let r = x86_reg_name(insn.op_register(i));
+                    if i == 0 && !is_read_only_op0 {
+                        if !regs_written.iter().any(|x| x == &r) {
+                            regs_written.push(r.clone());
+                        }
+                        if is_rmw_op0 && !regs_read.iter().any(|x| x == &r) {
+                            regs_read.push(r);
+                        }
+                    } else if !regs_read.iter().any(|x| x == &r) {
+                        regs_read.push(r);
+                    }
+                } else if insn.op_kind(i) == OpKind::Memory {
+                    if insn.memory_base() != Register::None {
+                        let r = x86_reg_name(insn.memory_base());
+                        if !regs_read.iter().any(|x| x == &r) {
+                            regs_read.push(r);
+                        }
+                    }
+                    if insn.memory_index() != Register::None {
+                        let r = x86_reg_name(insn.memory_index());
+                        if !regs_read.iter().any(|x| x == &r) {
+                            regs_read.push(r);
+                        }
+                    }
+                }
+            }
+        }
+
+        let resolved_target_name = branch_target
             .or(mem_ref)
             .and_then(|t| symbol_map.and_then(|m| m.get(&t)).cloned());
+
+        let operands = if let Some(t) = branch_target {
+            if let Some(ref sym) = resolved_target_name {
+                sym.clone()
+            } else if kind == InsnKind::Call {
+                format!("sub_{:X}", t)
+            } else {
+                raw_operands
+            }
+        } else {
+            raw_operands
+        };
+
+        let comment = if branch_target.is_some() {
+            None
+        } else {
+            resolved_target_name.clone()
+        };
 
         out.push(Instruction {
             va,
@@ -366,69 +981,306 @@ fn disasm_x86(
             mem_ref,
             mem_operand,
             comment,
+            stack_delta,
+            regs_read,
+            regs_written,
+            immediate,
+            is_indirect,
+            resolved_target_name,
         });
     }
 
     out
 }
 
-fn disasm_arm32(bytes: &[u8], base_va: u64) -> Vec<Instruction> {
-    let decoder = <ARMv7 as Arch>::Decoder::default();
-    let _ = &decoder;
-    let decoder = Arm32Decoder::default();
+fn is_arm32_cond_branch(mn: &str) -> bool {
+    matches!(
+        mn,
+        "beq"
+            | "bne"
+            | "bcs"
+            | "bhs"
+            | "bcc"
+            | "blo"
+            | "bmi"
+            | "bpl"
+            | "bvs"
+            | "bvc"
+            | "bhi"
+            | "bls"
+            | "bge"
+            | "blt"
+            | "bgt"
+            | "ble"
+            | "cbz"
+            | "cbnz"
+    )
+}
+
+fn classify_arm32(mn: &str, operands: &str) -> InsnKind {
+    // Explicit return patterns: `bx lr`, `mov pc, lr`, `pop {..., pc}`, `ldm* sp!, {..., pc}`
+    if (mn == "bx" && operands.trim() == "lr")
+        || (mn == "mov" && operands.starts_with("pc,") && operands.contains("lr"))
+        || ((mn == "pop" || mn.starts_with("ldm")) && operands.contains("pc"))
+    {
+        return InsnKind::Return;
+    }
+    if mn == "bl" || mn == "blx" || (mn.starts_with("bl") && mn.len() == 4) {
+        return InsnKind::Call;
+    }
+    if mn == "b" || mn == "bal" || mn == "bx" || mn == "bxj" {
+        return InsnKind::Branch;
+    }
+    if is_arm32_cond_branch(mn) {
+        return InsnKind::CondBranch;
+    }
+    if mn == "nop" {
+        return InsnKind::Nop;
+    }
+    if matches!(mn, "svc" | "swi" | "bkpt" | "mrs" | "msr" | "dmb" | "dsb" | "isb") {
+        return InsnKind::System;
+    }
+    if mn.starts_with("ldr")
+        || mn.starts_with("str")
+        || mn.starts_with("ldm")
+        || mn.starts_with("stm")
+        || mn == "push"
+        || mn == "pop"
+        || mn.starts_with("mov")
+        || mn.starts_with("mvn")
+    {
+        return InsnKind::DataTransfer;
+    }
+    if mn.starts_with("add")
+        || mn.starts_with("sub")
+        || mn.starts_with("rsb")
+        || mn.starts_with("mul")
+        || mn.starts_with("mla")
+        || mn.starts_with("and")
+        || mn.starts_with("orr")
+        || mn.starts_with("eor")
+        || mn.starts_with("bic")
+        || mn.starts_with("cmp")
+        || mn.starts_with("cmn")
+        || mn.starts_with("tst")
+        || mn.starts_with("teq")
+        || mn.starts_with("lsl")
+        || mn.starts_with("lsr")
+        || mn.starts_with("asr")
+        || mn.starts_with("ror")
+    {
+        return InsnKind::Arithmetic;
+    }
+    InsnKind::Normal
+}
+
+fn disasm_arm32(
+    bytes: &[u8],
+    base_va: u64,
+    symbol_map: Option<&FxHashMap<u64, String>>,
+) -> Vec<Instruction> {
+    let is_thumb = (base_va & 1) != 0;
+    let aligned_base = base_va & !1u64;
+    let decoder = if is_thumb {
+        Arm32Decoder::default_thumb()
+    } else {
+        Arm32Decoder::default()
+    };
+
     let mut out = Vec::with_capacity(bytes.len() / 4);
     let mut off = 0usize;
 
-    while off + 4 <= bytes.len() {
-        let va = base_va + off as u64;
-        let slice = &bytes[off..off + 4];
+    while off < bytes.len() {
+        let step_min = if is_thumb { 2 } else { 4 };
+        if off + step_min > bytes.len() {
+            break;
+        }
+        let va = aligned_base + off as u64;
+        let max_len = if is_thumb {
+            (bytes.len() - off).min(4)
+        } else {
+            4
+        };
+        let slice = &bytes[off..off + max_len];
         let mut reader = U8Reader::new(slice);
         match decoder.decode(&mut reader) {
             Ok(insn) => {
+                let insn_len = if is_thumb {
+                    let l = insn.len().to_const() as usize;
+                    if l == 0 { 2 } else { l }
+                } else {
+                    4
+                };
+                let raw = bytes[off..off + insn_len].to_vec();
                 let text = format!("{insn}");
-                let (mnemonic, operands) = match text.split_once(' ') {
+                let (mnemonic, raw_operands) = match text.split_once(' ') {
                     Some((m, rest)) => (m.to_string(), rest.trim().to_string()),
                     None => (text, String::new()),
                 };
-                let kind = if mnemonic.starts_with("bl") {
-                    InsnKind::Call
-                } else if mnemonic == "b" || mnemonic == "bx" {
-                    InsnKind::Branch
-                } else if mnemonic.starts_with('b') {
-                    InsnKind::CondBranch
-                } else if mnemonic == "nop" {
-                    InsnKind::Nop
+                let kind = classify_arm32(&mnemonic, &raw_operands);
+
+                let mut branch_target = None;
+                let mut mem_ref = None;
+                let is_indirect = (mnemonic == "bx" || mnemonic == "blx")
+                    && !raw_operands.starts_with('#')
+                    && !raw_operands.starts_with('$')
+                    && kind != InsnKind::Return;
+
+                // Decode ARM32 32-bit B / BL / BLX / LDR-PC literal targets directly from machine word
+                if !is_thumb && insn_len == 4 {
+                    let word = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                    let cond = (word >> 28) & 0xF;
+                    let op_top = (word >> 25) & 0x7;
+                    if op_top == 0b101 {
+                        // B / BL (cond != 0xF) or BLX imm (cond == 0xF)
+                        let imm24 = (word & 0x00FF_FFFF) as i32;
+                        let signed = (imm24 << 8) >> 6; // sign-extend 24-bit and << 2
+                        let half = if cond == 0xF {
+                            (((word >> 24) & 1) as i32) << 1
+                        } else {
+                            0
+                        };
+                        let target = (va.wrapping_add(8)).wrapping_add_signed(i64::from(signed + half));
+                        branch_target = Some(target);
+                    } else if ((word >> 26) & 0x3) == 0b01
+                        && ((word >> 25) & 1) == 0
+                        && ((word >> 20) & 1) == 1
+                        && ((word >> 16) & 0xF) == 15
+                    {
+                        // LDR Rd, [pc, #±imm12]
+                        let imm12 = i64::from(word & 0xFFF);
+                        let add = ((word >> 23) & 1) != 0;
+                        let pc_val = (va.wrapping_add(8)) & !3u64;
+                        let target = if add {
+                            pc_val.wrapping_add(imm12 as u64)
+                        } else {
+                            pc_val.wrapping_sub(imm12 as u64)
+                        };
+                        mem_ref = Some(target);
+                    }
+                }
+
+                let mem_operand = if raw_operands.contains('[') {
+                    let sz = if mnemonic.contains('b') {
+                        1
+                    } else if mnemonic.contains('h') {
+                        2
+                    } else {
+                        4
+                    };
+                    parse_bracket_mem_operand(&raw_operands, sz).map(Box::new)
                 } else {
-                    InsnKind::Normal
+                    None
                 };
+
+                let resolved_target_name = branch_target
+                    .or(mem_ref)
+                    .and_then(|t| symbol_map.and_then(|m| m.get(&t)).cloned());
+
+                let operands = if let Some(t) = branch_target {
+                    let target_str = if let Some(ref sym) = resolved_target_name {
+                        sym.clone()
+                    } else if kind == InsnKind::Call {
+                        format!("sub_{:X}", t)
+                    } else {
+                        format!("loc_{:X}", t)
+                    };
+                    if raw_operands.contains('$') {
+                        replace_pc_relative_token(&raw_operands, &target_str)
+                    } else {
+                        target_str
+                    }
+                } else {
+                    raw_operands
+                };
+
+                let stack_delta = if mnemonic == "push" {
+                    let count = operands.split(',').count() as i32;
+                    -(count * 4)
+                } else if mnemonic == "pop" {
+                    let count = operands.split(',').count() as i32;
+                    count * 4
+                } else if mnemonic == "sub" && operands.starts_with("sp, sp,") {
+                    operands
+                        .split(',')
+                        .nth(2)
+                        .and_then(parse_signed_hex_or_dec)
+                        .map(|v| -(v as i32))
+                        .unwrap_or(0)
+                } else if mnemonic == "add" && operands.starts_with("sp, sp,") {
+                    operands
+                        .split(',')
+                        .nth(2)
+                        .and_then(parse_signed_hex_or_dec)
+                        .map(|v| v as i32)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+
+                let immediate = operands
+                    .split(|c: char| c == ',' || c == '[' || c == ']')
+                    .find_map(|p| {
+                        let t = p.trim();
+                        if t.starts_with('#') {
+                            parse_signed_hex_or_dec(t)
+                        } else {
+                            None
+                        }
+                    });
+
+                let comment = if branch_target.is_some() {
+                    None
+                } else {
+                    resolved_target_name.clone()
+                };
+
                 out.push(Instruction {
                     va,
-                    bytes: slice.to_vec(),
+                    bytes: raw,
                     mnemonic,
                     operands,
                     kind,
-                    branch_target: None,
-                    mem_ref: None,
-                    mem_operand: None,
-                    comment: None,
+                    branch_target,
+                    mem_ref,
+                    mem_operand,
+                    comment,
+                    stack_delta,
+                    regs_read: Vec::new(),
+                    regs_written: Vec::new(),
+                    immediate,
+                    is_indirect,
+                    resolved_target_name,
                 });
+                off += insn_len;
             }
             Err(_) => {
-                let word = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+                let raw = bytes[off..off + step_min].to_vec();
+                let val = if step_min == 4 {
+                    u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+                } else {
+                    u32::from(u16::from_le_bytes([raw[0], raw[1]]))
+                };
                 out.push(Instruction {
                     va,
-                    bytes: slice.to_vec(),
-                    mnemonic: ".word".to_string(),
-                    operands: format!("0x{:08x}", word),
+                    bytes: raw,
+                    mnemonic: if step_min == 4 { ".word" } else { ".hword" }.to_string(),
+                    operands: format!("0x{:x}", val),
                     kind: InsnKind::Invalid,
                     branch_target: None,
                     mem_ref: None,
                     mem_operand: None,
                     comment: None,
+                    stack_delta: 0,
+                    regs_read: Vec::new(),
+                    regs_written: Vec::new(),
+                    immediate: Some(i64::from(val)),
+                    is_indirect: false,
+                    resolved_target_name: None,
                 });
+                off += step_min;
             }
         }
-        off += 4;
     }
 
     out

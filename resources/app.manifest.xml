@@ -3,10 +3,10 @@
     <assemblyIdentity
         version="0.1.0.0"
         processorArchitecture="*"
-        name="HelloGPUI.Desktop"
+        name="VoidReverse.Desktop"
         type="win32"
     />
-    <description>Hello World GPUI Desktop Application</description>
+    <description>Void-Reverse Binary Analysis &amp; Decompiler Workstation</description>
     <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
         <application>
             <!-- Windows 10 and Windows 11 -->

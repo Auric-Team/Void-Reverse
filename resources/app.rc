@@ -17,12 +17,12 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "CompanyName",      "Hello GPUI"
-            VALUE "FileDescription",  "Hello World GPUI Desktop Application"
+            VALUE "CompanyName",      "Void-Reverse"
+            VALUE "FileDescription",  "Void-Reverse - Binary Analysis & Decompiler Workstation"
             VALUE "FileVersion",      "0.1.0.0"
-            VALUE "InternalName",     "hello-gpui"
-            VALUE "OriginalFilename", "hello-gpui.exe"
-            VALUE "ProductName",      "Hello GPUI"
+            VALUE "InternalName",     "void-reverse"
+            VALUE "OriginalFilename", "void-reverse.exe"
+            VALUE "ProductName",      "Void-Reverse"
             VALUE "ProductVersion",   "0.1.0"
         END
     END

@@ -3,7 +3,7 @@ use gpui::{
     ParentElement, Styled, Window, div, px,
 };
 
-use crate::ui::theme::{self, c};
+use crate::ui::theme::{self, c, ca};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextInputOutcome {
@@ -17,6 +17,7 @@ pub enum TextInputOutcome {
 pub struct TextInputState {
     pub value: String,
     pub cursor: usize,
+    pub selection_anchor: Option<usize>,
     pub placeholder: String,
     pub monospace: bool,
     pub focus: FocusHandle,
@@ -27,6 +28,7 @@ impl TextInputState {
         Self {
             value: String::new(),
             cursor: 0,
+            selection_anchor: None,
             placeholder: placeholder.into(),
             monospace,
             focus,
@@ -36,20 +38,59 @@ impl TextInputState {
     pub fn set_value(&mut self, value: impl Into<String>) {
         self.value = value.into();
         self.cursor = self.value.len();
+        self.selection_anchor = None;
+    }
+
+    pub fn select_all(&mut self) {
+        if !self.value.is_empty() {
+            self.selection_anchor = Some(0);
+            self.cursor = self.value.len();
+        }
     }
 
     pub fn clear(&mut self) {
         self.value.clear();
         self.cursor = 0;
+        self.selection_anchor = None;
+    }
+
+    fn clamp_pos(&self, mut pos: usize) -> usize {
+        if pos > self.value.len() {
+            pos = self.value.len();
+        }
+        while pos > 0 && !self.value.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        pos
     }
 
     fn clamp_cursor(&mut self) {
-        if self.cursor > self.value.len() {
-            self.cursor = self.value.len();
+        self.cursor = self.clamp_pos(self.cursor);
+        if let Some(anc) = self.selection_anchor {
+            let clamped = self.clamp_pos(anc);
+            self.selection_anchor = (clamped != self.cursor).then_some(clamped);
         }
-        while self.cursor > 0 && !self.value.is_char_boundary(self.cursor) {
-            self.cursor -= 1;
+    }
+
+    fn selection_range(&self) -> Option<(usize, usize)> {
+        let anc = self.selection_anchor?;
+        if anc == self.cursor {
+            None
+        } else if anc < self.cursor {
+            Some((anc, self.cursor))
+        } else {
+            Some((self.cursor, anc))
         }
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        if let Some((start, end)) = self.selection_range() {
+            self.value.drain(start..end);
+            self.cursor = start;
+            self.selection_anchor = None;
+            return true;
+        }
+        false
     }
 
     fn prev_char_boundary(&self, pos: usize) -> usize {
@@ -101,6 +142,7 @@ impl TextInputState {
                             .filter(|ch| *ch != '\r' && *ch != '\n')
                             .collect();
                         if !clean.is_empty() {
+                            self.delete_selection();
                             self.value.insert_str(self.cursor, &clean);
                             self.cursor += clean.len();
                             return TextInputOutcome::Changed;
@@ -109,8 +151,31 @@ impl TextInputState {
                     return TextInputOutcome::Ignored;
                 }
                 "c" | "C" => {
-                    if !self.value.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(self.value.clone()));
+                    let clip = if let Some((s, e)) = self.selection_range() {
+                        self.value[s..e].to_string()
+                    } else {
+                        self.value.clone()
+                    };
+                    if !clip.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(clip));
+                    }
+                    return TextInputOutcome::Ignored;
+                }
+                "x" | "X" => {
+                    let clip = if let Some((s, e)) = self.selection_range() {
+                        let out = self.value[s..e].to_string();
+                        self.delete_selection();
+                        Some(out)
+                    } else if !self.value.is_empty() {
+                        let out = self.value.clone();
+                        self.clear();
+                        Some(out)
+                    } else {
+                        None
+                    };
+                    if let Some(text) = clip {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        return TextInputOutcome::Changed;
                     }
                     return TextInputOutcome::Ignored;
                 }
@@ -122,7 +187,7 @@ impl TextInputState {
                     return TextInputOutcome::Ignored;
                 }
                 "a" | "A" => {
-                    self.cursor = self.value.len();
+                    self.select_all();
                     return TextInputOutcome::Ignored;
                 }
                 _ => return TextInputOutcome::Ignored,
@@ -135,6 +200,9 @@ impl TextInputState {
 
         match key {
             "backspace" => {
+                if self.delete_selection() {
+                    return TextInputOutcome::Changed;
+                }
                 if self.cursor > 0 {
                     let prev = self.prev_char_boundary(self.cursor);
                     self.value.drain(prev..self.cursor);
@@ -144,6 +212,9 @@ impl TextInputState {
                 TextInputOutcome::Ignored
             }
             "delete" => {
+                if self.delete_selection() {
+                    return TextInputOutcome::Changed;
+                }
                 if self.cursor < self.value.len() {
                     let next = self.next_char_boundary(self.cursor);
                     self.value.drain(self.cursor..next);
@@ -152,22 +223,57 @@ impl TextInputState {
                 TextInputOutcome::Ignored
             }
             "left" => {
-                self.cursor = self.prev_char_boundary(self.cursor);
+                if ks.modifiers.shift {
+                    if self.selection_anchor.is_none() {
+                        self.selection_anchor = Some(self.cursor);
+                    }
+                    self.cursor = self.prev_char_boundary(self.cursor);
+                } else if let Some((s, _)) = self.selection_range() {
+                    self.cursor = s;
+                    self.selection_anchor = None;
+                } else {
+                    self.cursor = self.prev_char_boundary(self.cursor);
+                }
                 TextInputOutcome::Ignored
             }
             "right" => {
-                self.cursor = self.next_char_boundary(self.cursor);
+                if ks.modifiers.shift {
+                    if self.selection_anchor.is_none() {
+                        self.selection_anchor = Some(self.cursor);
+                    }
+                    self.cursor = self.next_char_boundary(self.cursor);
+                } else if let Some((_, e)) = self.selection_range() {
+                    self.cursor = e;
+                    self.selection_anchor = None;
+                } else {
+                    self.cursor = self.next_char_boundary(self.cursor);
+                }
                 TextInputOutcome::Ignored
             }
             "home" => {
+                if ks.modifiers.shift {
+                    if self.selection_anchor.is_none() {
+                        self.selection_anchor = Some(self.cursor);
+                    }
+                } else {
+                    self.selection_anchor = None;
+                }
                 self.cursor = 0;
                 TextInputOutcome::Ignored
             }
             "end" => {
+                if ks.modifiers.shift {
+                    if self.selection_anchor.is_none() {
+                        self.selection_anchor = Some(self.cursor);
+                    }
+                } else {
+                    self.selection_anchor = None;
+                }
                 self.cursor = self.value.len();
                 TextInputOutcome::Ignored
             }
             "space" => {
+                self.delete_selection();
                 self.value.insert(self.cursor, ' ');
                 self.cursor += 1;
                 TextInputOutcome::Changed
@@ -181,6 +287,7 @@ impl TextInputState {
                 if let Some(s) = text {
                     let clean: String = s.chars().filter(|ch| !ch.is_control()).collect();
                     if !clean.is_empty() {
+                        self.delete_selection();
                         self.value.insert_str(self.cursor, &clean);
                         self.cursor += clean.len();
                         return TextInputOutcome::Changed;
@@ -198,11 +305,12 @@ impl TextInputState {
         cx: &mut Context<V>,
         on_focus_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     ) -> impl IntoElement {
+        let t = theme::p();
         let is_focused = self.focus.is_focused(window);
         let border_col = if is_focused {
-            c(theme::BORDER_ACTIVE)
+            c(t.border_active)
         } else {
-            c(theme::BORDER)
+            c(t.border)
         };
         let font = if self.monospace {
             theme::FONT_MONO
@@ -210,25 +318,31 @@ impl TextInputState {
             theme::FONT_UI
         };
 
-        let mut cursor = self.cursor.min(self.value.len());
-        while cursor > 0 && !self.value.is_char_boundary(cursor) {
-            cursor -= 1;
-        }
-        let (before, after) = self.value.split_at(cursor);
+        let cursor = self.clamp_pos(self.cursor);
+        let sel = self.selection_anchor.and_then(|anc| {
+            let a = self.clamp_pos(anc);
+            if a == cursor {
+                None
+            } else if a < cursor {
+                Some((a, cursor))
+            } else {
+                Some((cursor, a))
+            }
+        });
 
         div()
             .id(id)
             .track_focus(&self.focus)
             .flex()
             .items_center()
-            .h(px(26.0))
-            .px(px(8.0))
-            .bg(c(theme::BG_BASE))
+            .h(px(24.0))
+            .px(px(7.0))
+            .bg(c(t.bg_base))
             .border_1()
             .border_color(border_col)
-            .rounded(px(3.0))
+            .rounded(px(2.0))
             .font_family(font)
-            .text_size(px(12.0))
+            .text_size(px(11.5))
             .overflow_x_hidden()
             .cursor_text()
             .on_mouse_down(
@@ -239,33 +353,56 @@ impl TextInputState {
             )
             .child(if self.value.is_empty() && !is_focused {
                 div()
-                    .text_color(c(theme::TEXT_MUTED))
+                    .whitespace_nowrap()
+                    .text_color(c(t.text_muted))
                     .child(self.placeholder.clone())
                     .into_any_element()
             } else if self.value.is_empty() && is_focused {
                 div()
                     .flex()
                     .items_center()
+                    .whitespace_nowrap()
+                    .child(div().w(px(1.5)).h(px(13.0)).bg(c(t.accent)).mr(px(2.0)))
                     .child(
                         div()
-                            .w(px(1.5))
-                            .h(px(14.0))
-                            .bg(c(theme::ACCENT))
-                            .mr(px(2.0)),
-                    )
-                    .child(
-                        div()
-                            .text_color(c(theme::TEXT_MUTED))
+                            .text_color(c(t.text_muted))
                             .child(self.placeholder.clone()),
                     )
                     .into_any_element()
+            } else if let Some((s, e)) = sel {
+                let pre = &self.value[..s];
+                let mid = &self.value[s..e];
+                let post = &self.value[e..];
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .text_color(c(t.text_primary));
+                if !pre.is_empty() {
+                    row = row.child(pre.to_string());
+                }
+                row = row.child(
+                    div()
+                        .bg(ca(t.accent, 0x45))
+                        .text_color(c(t.text_primary))
+                        .child(mid.to_string()),
+                );
+                if !post.is_empty() {
+                    row = row.child(post.to_string());
+                }
+                row.into_any_element()
             } else {
-                let mut row = div().flex().items_center().text_color(c(theme::TEXT_PRIMARY));
+                let (before, after) = self.value.split_at(cursor);
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .text_color(c(t.text_primary));
                 if !before.is_empty() {
                     row = row.child(before.to_string());
                 }
                 if is_focused {
-                    row = row.child(div().w(px(1.5)).h(px(14.0)).bg(c(theme::ACCENT)));
+                    row = row.child(div().w(px(1.5)).h(px(13.0)).bg(c(t.accent)));
                 }
                 if !after.is_empty() {
                     row = row.child(after.to_string());

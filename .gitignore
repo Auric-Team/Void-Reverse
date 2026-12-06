@@ -1,4 +1,9 @@
 /target
+/dist
+/installer/target
+/installer/payload/*.vpkg
+/installer/resources/app.ico
 *.voidproj
+*.vrev
 *.log
 *.pdb

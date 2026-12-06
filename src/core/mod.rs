@@ -1,5 +1,9 @@
 pub mod analyzer;
+pub mod demangle;
 pub mod disasm;
 pub mod loader;
 pub mod project;
+pub mod search;
+pub mod signatures;
 pub mod types;
+pub mod types_db;

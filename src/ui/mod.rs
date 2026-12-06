@@ -1,12 +1,17 @@
+pub mod crash_guard;
 pub mod decompile_view;
 pub mod disasm_view;
+pub mod drawer;
 pub mod graph_view;
 pub mod hex_view;
 pub mod inspector;
 pub mod modals;
+pub mod nav_band;
+pub mod overview_view;
 pub mod sidebar;
 pub mod state;
 pub mod text_input;
 pub mod theme;
 pub mod titlebar;
+pub mod types_view;
 pub mod workspace;

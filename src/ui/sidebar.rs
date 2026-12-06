@@ -1,11 +1,11 @@
 use std::ops::Range;
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, Window, div, px,
-    uniform_list,
+    Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, Window, div,
+    prelude::FluentBuilder, px, uniform_list,
 };
 
-use crate::ui::state::{SidebarTab, SortField, WorkspaceState};
+use crate::ui::state::{SidebarTab, SortField, ViewMode, WorkspaceState};
 use crate::ui::theme::{self, c, ca};
 use crate::ui::workspace::VoidWorkspace;
 
@@ -14,53 +14,91 @@ pub fn render_sidebar(
     window: &mut Window,
     cx: &mut Context<VoidWorkspace>,
 ) -> impl IntoElement {
+    let t = theme::p();
     let state = &ws.state;
     let tab = state.sidebar_tab;
-    let (fn_cnt, exp_cnt, imp_cnt, str_cnt, sec_cnt) = if let Some(a) = &state.analysis {
-        (
-            state.filtered_func_indices.len(),
-            state.filtered_export_indices.len(),
-            state.filtered_import_indices.len(),
-            state.filtered_string_indices.len(),
-            a.image.sections.len(),
-        )
+    let (fn_cnt, exp_cnt, imp_cnt, str_cnt, sec_cnt, ty_cnt, name_cnt) =
+        if let Some(a) = &state.analysis {
+            (
+                state.filtered_func_indices.len(),
+                state.filtered_export_indices.len(),
+                state.filtered_import_indices.len(),
+                state.filtered_string_indices.len(),
+                a.image.sections.len(),
+                state.local_types.len(),
+                state.filtered_name_entries.len(),
+            )
+        } else {
+            (0, 0, 0, 0, 0, state.local_types.len(), 0)
+        };
+
+    let (item_count, total_count, tab_noun) = match tab {
+        SidebarTab::Functions => (
+            fn_cnt,
+            state
+                .analysis
+                .as_ref()
+                .map_or(0, |a| a.functions.len()),
+            "functions",
+        ),
+        SidebarTab::Exports => (
+            exp_cnt,
+            state
+                .analysis
+                .as_ref()
+                .map_or(0, |a| a.image.exports.len()),
+            "exports",
+        ),
+        SidebarTab::Imports => (
+            imp_cnt,
+            state
+                .analysis
+                .as_ref()
+                .map_or(0, |a| a.image.imports.len()),
+            "imports",
+        ),
+        SidebarTab::Strings => (
+            str_cnt,
+            state
+                .analysis
+                .as_ref()
+                .map_or(0, |a| a.strings.len()),
+            "strings",
+        ),
+        SidebarTab::Sections => (sec_cnt, sec_cnt, "sections"),
+        SidebarTab::Types => (ty_cnt, ty_cnt, "types"),
+        SidebarTab::Names => (name_cnt, name_cnt, "names"),
+    };
+
+    let count_summary = if item_count == total_count {
+        format!("{total_count} {tab_noun}")
     } else {
-        (0, 0, 0, 0, 0)
+        format!("{item_count} / {total_count} {tab_noun}")
     };
 
-    let item_count = match tab {
-        SidebarTab::Functions => fn_cnt,
-        SidebarTab::Exports => exp_cnt,
-        SidebarTab::Imports => imp_cnt,
-        SidebarTab::Strings => str_cnt,
-        SidebarTab::Sections => sec_cnt,
-    };
+    let width = state.sidebar_width.clamp(210.0, 520.0);
 
-    let tab_counts = [fn_cnt, exp_cnt, imp_cnt, str_cnt, sec_cnt];
-
-    let compact = window.viewport_size().width < px(1240.0);
     div()
-        .w(px(if compact { 224.0 } else { 276.0 }))
+        .w(px(width))
         .flex_shrink_0()
         .h_full()
+        .min_h_0()
         .flex()
         .flex_col()
-        .bg(c(theme::BG_PANEL))
-        .border_r_1()
-        .border_color(c(theme::BORDER))
-        // Tab bar
+        .bg(c(t.bg_panel))
+        .overflow_hidden()
+        // Tab strip (7 crisp uniform tabs, zero colliding counts)
         .child(
             div()
                 .flex()
                 .items_center()
-                .h(px(30.0))
-                .px(px(2.0))
-                .bg(c(theme::BG_SURFACE))
+                .h(px(28.0))
+                .flex_shrink_0()
+                .bg(c(t.bg_surface))
                 .border_b_1()
-                .border_color(c(theme::BORDER))
-                .children(SidebarTab::ALL.iter().enumerate().map(|(i, &t)| {
-                    let active = t == tab;
-                    let cnt = format_compact_count(tab_counts[i]);
+                .border_color(c(t.border))
+                .children(SidebarTab::ALL.iter().enumerate().map(|(i, &st)| {
+                    let active = st == tab;
                     div()
                         .id(("sb-tab", i))
                         .flex_1()
@@ -71,47 +109,47 @@ pub fn render_sidebar(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .gap(px(3.0))
                         .cursor_pointer()
+                        .bg(if active {
+                            c(t.bg_panel)
+                        } else {
+                            ca(t.bg_surface, 0)
+                        })
                         .border_b_2()
                         .border_color(if active {
-                            c(theme::ACCENT)
+                            c(t.accent)
                         } else {
-                            ca(theme::BORDER, 0)
+                            ca(t.border, 0)
                         })
                         .text_size(px(10.5))
                         .text_color(if active {
-                            c(theme::TEXT_PRIMARY)
+                            c(t.text_primary)
                         } else {
-                            c(theme::TEXT_SECONDARY)
+                            c(t.text_secondary)
                         })
-                        .hover(|s| s.bg(c(theme::BG_HOVER)))
+                        .whitespace_nowrap()
+                        .hover(|s| s.bg(c(t.bg_hover)).text_color(c(t.text_primary)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _ev, _w, cx| {
-                                this.state.sidebar_tab = t;
+                                this.state.sidebar_tab = st;
                                 cx.notify();
                             }),
                         )
-                        .child(t.label())
-                        .children((!compact).then(|| {
-                            div()
-                                .text_size(px(9.5))
-                                .font_family(theme::FONT_MONO)
-                                .text_color(c(theme::TEXT_MUTED))
-                                .child(cnt)
-                        }))
+                        .child(st.label())
                 })),
         )
-        // Filter + Sort bar
+        // Filter + Count + Sort strip
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .flex_shrink_0()
+                .gap(px(5.0))
                 .p(px(6.0))
+                .bg(c(t.bg_panel))
                 .border_b_1()
-                .border_color(c(theme::BORDER))
+                .border_color(c(t.border))
                 .child(ws.state.sidebar_filter.render(
                     "sidebar-filter-input",
                     window,
@@ -126,14 +164,25 @@ pub fn render_sidebar(
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_size(px(10.0))
-                        .text_color(c(theme::TEXT_MUTED))
-                        .child("SORT")
+                        .gap(px(4.0))
                         .child(
                             div()
+                                .min_w_0()
+                                .flex_1()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(10.0))
+                                .text_color(c(t.text_muted))
+                                .child(count_summary),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
+                                .gap(px(2.0))
                                 .children(
                                     [SortField::Va, SortField::Name, SortField::Size, SortField::Xrefs]
                                         .into_iter()
@@ -141,27 +190,29 @@ pub fn render_sidebar(
                                         .map(|(i, sf)| {
                                             let active = ws.state.sort_field == sf;
                                             let arrow = if active {
-                                                if ws.state.sort_asc { " ^" } else { " v" }
+                                                if ws.state.sort_asc { "^" } else { "v" }
                                             } else {
                                                 ""
                                             };
                                             div()
                                                 .id(("sb-sort", i))
-                                                .px(px(5.0))
+                                                .px(px(4.0))
                                                 .py(px(1.0))
                                                 .rounded(px(2.0))
                                                 .cursor_pointer()
+                                                .font_family(theme::FONT_MONO)
+                                                .text_size(px(9.5))
                                                 .bg(if active {
-                                                    c(theme::ACCENT_DIM)
+                                                    c(t.accent_dim)
                                                 } else {
-                                                    c(theme::BG_SURFACE)
+                                                    c(t.bg_surface)
                                                 })
                                                 .text_color(if active {
-                                                    c(theme::ACCENT)
+                                                    c(t.accent)
                                                 } else {
-                                                    c(theme::TEXT_SECONDARY)
+                                                    c(t.text_muted)
                                                 })
-                                                .hover(|s| s.bg(c(theme::BG_HOVER)))
+                                                .hover(|s| s.bg(c(t.bg_hover)))
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(move |this, _ev, _w, cx| {
@@ -181,16 +232,19 @@ pub fn render_sidebar(
                         ),
                 ),
         )
+        // Column Header
+        .child(render_column_header(tab))
         // Virtualized list
         .child(if item_count == 0 {
             div()
                 .flex_1()
+                .min_h_0()
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.0))
-                .text_color(c(theme::TEXT_MUTED))
-                .child(if ws.state.analysis.is_some() {
+                .text_size(px(11.5))
+                .text_color(c(t.text_muted))
+                .child(if ws.state.analysis.is_some() || tab == SidebarTab::Types {
                     "No matching items"
                 } else {
                     "No binary loaded"
@@ -199,20 +253,56 @@ pub fn render_sidebar(
         } else {
             let scroll = ws.state.sidebar_scroll.clone();
             let entity = cx.entity().clone();
-            uniform_list("sidebar-list", item_count, move |range: Range<usize>, _w, cx| {
-                let mut rows = Vec::with_capacity(range.len());
-                let ws_ref = entity.read(cx);
-                let s = &ws_ref.state;
-                for idx in range {
-                    rows.push(render_sidebar_row(s, idx, &entity));
-                }
-                rows
-            })
-            .track_scroll(scroll)
-            .flex_1()
-            .w_full()
-            .into_any_element()
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    uniform_list("sidebar-list", item_count, move |range: Range<usize>, _w, cx| {
+                        let mut rows = Vec::with_capacity(range.len());
+                        let ws_ref = entity.read(cx);
+                        let s = &ws_ref.state;
+                        for idx in range {
+                            rows.push(render_sidebar_row(s, idx, &entity));
+                        }
+                        rows
+                    })
+                    .track_scroll(scroll)
+                    .size_full(),
+                )
+                .into_any_element()
         })
+}
+
+fn render_column_header(tab: SidebarTab) -> impl IntoElement {
+    let t = theme::p();
+    let (c1, c2, c3) = match tab {
+        SidebarTab::Functions => ("ADDRESS", "NAME", "SIZE"),
+        SidebarTab::Exports => ("ADDRESS", "EXPORT", "SIZE"),
+        SidebarTab::Imports => ("THUNK", "IMPORT", "LIB"),
+        SidebarTab::Strings => ("ADDRESS", "LITERAL", "XREF"),
+        SidebarTab::Sections => ("ADDRESS", "SECTION", "ENT"),
+        SidebarTab::Types => ("KIND", "TYPE NAME", "SIZE"),
+        SidebarTab::Names => ("ADDRESS", "SYMBOL", "TAG"),
+    };
+    div()
+        .h(px(20.0))
+        .flex_shrink_0()
+        .w_full()
+        .px(px(8.0))
+        .bg(c(t.bg_surface))
+        .border_b_1()
+        .border_color(c(t.border_subtle))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .font_family(theme::FONT_MONO)
+        .text_size(px(9.0))
+        .text_color(c(t.text_muted))
+        .child(div().w(px(62.0)).flex_shrink_0().child(c1))
+        .child(div().flex_1().min_w_0().child(c2))
+        .child(div().w(px(50.0)).flex_shrink_0().text_right().child(c3))
 }
 
 fn render_sidebar_row(
@@ -220,25 +310,102 @@ fn render_sidebar_row(
     idx: usize,
     entity: &gpui::Entity<VoidWorkspace>,
 ) -> gpui::AnyElement {
+    let t = theme::p();
+
+    // Types tab works even without a binary loaded
+    if s.sidebar_tab == SidebarTab::Types {
+        let Some(ty) = s.local_types.get(idx) else {
+            return div().h(px(22.0)).into_any_element();
+        };
+        let selected = s.view_mode == ViewMode::Types && s.selected_type_index == idx;
+        let bg = if selected {
+            c(t.bg_selected)
+        } else if idx % 2 == 1 {
+            c(t.bg_row_alt)
+        } else {
+            c(t.bg_panel)
+        };
+        let e_click = entity.clone();
+        return div()
+            .id(("sb-type-row", idx))
+            .h(px(22.0))
+            .w_full()
+            .px(px(6.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .bg(bg)
+            .border_l_2()
+            .border_color(if selected {
+                c(t.accent)
+            } else {
+                ca(t.border, 0)
+            })
+            .overflow_hidden()
+            .cursor_pointer()
+            .hover(|st| st.bg(c(t.bg_hover)))
+            .on_mouse_down(MouseButton::Left, move |_ev, _w, cx| {
+                e_click.update(cx, |this, cx| {
+                    this.state.selected_type_index = idx;
+                    this.state.view_mode = ViewMode::Types;
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .w(px(54.0))
+                    .flex_shrink_0()
+                    .font_family(theme::FONT_MONO)
+                    .text_size(px(10.0))
+                    .text_color(c(t.syn_keyword))
+                    .child(ty.kind.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .font_family(theme::FONT_MONO)
+                    .text_size(px(11.0))
+                    .text_color(c(t.syn_type))
+                    .child(ty.name.clone()),
+            )
+            .child(
+                div()
+                    .w(px(48.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .font_family(theme::FONT_MONO)
+                    .text_size(px(10.0))
+                    .text_color(c(t.text_muted))
+                    .child(format!("0x{:x}", ty.size)),
+            )
+            .into_any_element();
+    }
+
     let Some(analysis) = &s.analysis else {
-        return div().h(px(24.0)).into_any_element();
+        return div().h(px(22.0)).into_any_element();
     };
 
     let (va, primary, badge, badge_col, sub_right, selected) = match s.sidebar_tab {
         SidebarTab::Functions => {
             let Some(&f_idx) = s.filtered_func_indices.get(idx) else {
-                return div().h(px(24.0)).into_any_element();
+                return div().h(px(22.0)).into_any_element();
             };
             let Some(f) = analysis.functions.get(f_idx) else {
-                return div().h(px(24.0)).into_any_element();
+                return div().h(px(22.0)).into_any_element();
             };
             let name = s.display_func_name(f).to_string();
-            let (b, bc) = if f.is_export {
-                ("EXP", theme::STATUS_OK)
+            let (b, bc) = if s.annotations.renames.contains_key(&f.va) {
+                ("U", t.accent_warm)
+            } else if f.is_export {
+                ("E", t.status_ok)
             } else if f.is_import_stub {
-                ("PLT", theme::SYN_CTRL)
+                ("P", t.syn_ctrl)
             } else {
-                ("", theme::TEXT_MUTED)
+                ("", t.text_muted)
             };
             let sel = s.selected_func_va == Some(f.va);
             (
@@ -246,75 +413,81 @@ fn render_sidebar_row(
                 name,
                 b.to_string(),
                 bc,
-                format!("{}B", f.size),
+                format_compact_size(f.size),
                 sel,
             )
         }
         SidebarTab::Exports => {
             let Some(&e_idx) = s.filtered_export_indices.get(idx) else {
-                return div().h(px(24.0)).into_any_element();
+                return div().h(px(22.0)).into_any_element();
             };
             let Some(sym) = analysis.image.exports.get(e_idx) else {
-                return div().h(px(24.0)).into_any_element();
+                return div().h(px(22.0)).into_any_element();
             };
             let name = s.display_symbol_name(sym).to_string();
             (
                 sym.va,
                 name,
-                "EXP".to_string(),
-                theme::STATUS_OK,
+                "E".to_string(),
+                t.status_ok,
                 format!("0x{:x}", sym.size),
                 s.current_va == sym.va,
             )
         }
         SidebarTab::Imports => {
             let Some(&i_idx) = s.filtered_import_indices.get(idx) else {
-                return div().h(px(24.0)).into_any_element();
+                return div().h(px(22.0)).into_any_element();
             };
             let Some(sym) = analysis.image.imports.get(i_idx) else {
-                return div().h(px(24.0)).into_any_element();
+                return div().h(px(22.0)).into_any_element();
             };
-            let plt_va = analysis
-                .image
-                .plt_stubs
-                .iter()
-                .find(|p| p.name == sym.name)
-                .map(|p| p.stub_va)
+            let plt_va = s
+                .plt_by_name
+                .get(&sym.name)
+                .copied()
                 .unwrap_or(sym.va);
+            let lib = sym
+                .library
+                .as_deref()
+                .unwrap_or("")
+                .trim_end_matches(".dll")
+                .trim_end_matches(".DLL")
+                .trim_end_matches(".so")
+                .to_string();
             (
                 plt_va,
                 sym.name.clone(),
-                "IMP".to_string(),
-                theme::SYN_CTRL,
-                sym.library.clone().unwrap_or_default(),
+                "I".to_string(),
+                t.syn_ctrl,
+                lib,
                 plt_va != 0 && s.current_va == plt_va,
             )
         }
         SidebarTab::Strings => {
             let Some(&s_idx) = s.filtered_string_indices.get(idx) else {
-                return div().h(px(24.0)).into_any_element();
+                return div().h(px(22.0)).into_any_element();
             };
             let Some(st) = analysis.strings.get(s_idx) else {
-                return div().h(px(24.0)).into_any_element();
+                return div().h(px(22.0)).into_any_element();
             };
             let preview: String = st
                 .value
                 .chars()
-                .take(28)
+                .take(48)
                 .map(|ch| if ch == '\n' || ch == '\r' || ch == '\t' { ' ' } else { ch })
                 .collect();
             (
                 st.va,
                 format!("\"{preview}\""),
-                st.section.clone(),
-                theme::SYN_STRING,
+                "S".to_string(),
+                t.syn_string,
                 format!("{}x", st.xref_count),
                 s.current_va == st.va,
             )
         }
         SidebarTab::Sections => {
             let Some(sec) = analysis.image.sections.get(idx) else {
-                return div().h(px(24.0)).into_any_element();
+                return div().h(px(22.0)).into_any_element();
             };
             let perms = format!(
                 "{}{}{}",
@@ -323,11 +496,11 @@ fn render_sidebar_row(
                 if sec.executable { 'X' } else { '-' }
             );
             let ent_col = if sec.entropy > 7.2 {
-                theme::STATUS_ERR
+                t.status_err
             } else if sec.executable {
-                theme::ACCENT
+                t.accent
             } else {
-                theme::TEXT_SECONDARY
+                t.text_secondary
             };
             (
                 sec.va,
@@ -338,35 +511,60 @@ fn render_sidebar_row(
                 s.current_va >= sec.va && s.current_va < sec.va.saturating_add(sec.size),
             )
         }
+        SidebarTab::Names => {
+            let Some(ne) = s.filtered_name_entries.get(idx) else {
+                return div().h(px(22.0)).into_any_element();
+            };
+            let bc = match ne.tag {
+                "USR" => t.accent_warm,
+                "EXP" => t.status_ok,
+                "PLT" => t.syn_ctrl,
+                _ => t.syn_symbol,
+            };
+            (
+                ne.va,
+                ne.name.clone(),
+                String::new(),
+                bc,
+                ne.tag.to_string(),
+                s.current_va == ne.va || s.selected_func_va == Some(ne.va),
+            )
+        }
+        SidebarTab::Types => unreachable!(),
     };
 
     let bg = if selected {
-        c(theme::BG_SELECTED)
+        c(t.bg_selected)
     } else if idx % 2 == 1 {
-        c(theme::BG_ROW_ALT)
+        c(t.bg_row_alt)
     } else {
-        c(theme::BG_PANEL)
+        c(t.bg_panel)
     };
     let entity_click = entity.clone();
+    let va_str = if va > 0xFFFF_FFFF {
+        format!("{va:010x}")
+    } else {
+        format!("{va:08x}")
+    };
 
     div()
         .id(("sb-row", idx))
-        .h(px(24.0))
+        .h(px(22.0))
         .w_full()
         .px(px(6.0))
         .flex()
         .items_center()
-        .justify_between()
-        .gap(px(4.0))
+        .gap(px(5.0))
         .bg(bg)
         .border_l_2()
         .border_color(if selected {
-            c(theme::ACCENT)
+            c(t.accent)
         } else {
-            ca(theme::BORDER, 0)
+            ca(t.border, 0)
         })
+        .overflow_hidden()
         .cursor_pointer()
-        .hover(|st| st.bg(c(theme::BG_HOVER)))
+        .hover(|st| st.bg(c(t.bg_hover)))
         .on_mouse_down(MouseButton::Left, move |_ev, _w, cx| {
             if va != 0 {
                 entity_click.update(cx, |this, cx| {
@@ -374,71 +572,75 @@ fn render_sidebar_row(
                 });
             }
         })
+        // Fixed-width VA column
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .min_w_0()
-                .flex_1()
-                .child(
-                    div()
-                        .font_family(theme::FONT_MONO)
-                        .text_size(px(10.5))
-                        .text_color(c(theme::SYN_ADDRESS))
-                        .child(format!("{va:08x}")),
-                )
-                .when(!badge.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .px(px(3.0))
-                            .rounded(px(2.0))
-                            .bg(ca(badge_col, 0x26))
-                            .font_family(theme::FONT_MONO)
-                            .text_size(px(9.0))
-                            .text_color(c(badge_col))
-                            .child(badge),
-                    )
-                })
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .overflow_x_hidden()
-                        .whitespace_nowrap()
-                        .font_family(theme::FONT_MONO)
-                        .text_size(px(11.0))
-                        .text_color(if selected {
-                            c(theme::TEXT_PRIMARY)
-                        } else {
-                            c(theme::TEXT_SECONDARY)
-                        })
-                        .child(primary),
-                ),
-        )
-        .child(
-            div()
+                .w(px(62.0))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .font_family(theme::FONT_MONO)
                 .text_size(px(10.0))
-                .text_color(c(theme::TEXT_MUTED))
+                .text_color(c(t.syn_address))
+                .child(va_str),
+        )
+        // Optional crisp 1-char / perms indicator
+        .when(!badge.is_empty(), |d| {
+            let bw = if badge.len() <= 1 { 14.0 } else { 28.0 };
+            d.child(
+                div()
+                    .w(px(bw))
+                    .flex_shrink_0()
+                    .text_center()
+                    .rounded(px(1.5))
+                    .bg(ca(badge_col, 0x20))
+                    .font_family(theme::FONT_MONO)
+                    .text_size(px(9.0))
+                    .text_color(c(badge_col))
+                    .child(badge),
+            )
+        })
+        // Name column: strictly clipped with ellipsis so it NEVER collides into right column
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .pr(px(8.0))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .font_family(theme::FONT_MONO)
+                .text_size(px(10.5))
+                .text_color(if selected {
+                    c(t.text_primary)
+                } else {
+                    c(t.text_secondary)
+                })
+                .child(primary),
+        )
+        // Fixed-width right-aligned metadata column
+        .child(
+            div()
+                .w(px(50.0))
+                .flex_shrink_0()
+                .text_right()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .font_family(theme::FONT_MONO)
+                .text_size(px(9.5))
+                .text_color(c(t.text_muted))
                 .child(sub_right),
         )
         .into_any_element()
 }
 
-trait DivWhen: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-}
-impl DivWhen for gpui::Div {}
-
-fn format_compact_count(n: usize) -> String {
-    if n >= 10_000 {
-        format!("{:.1}k", n as f64 / 1000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}k", n as f64 / 1000.0)
+fn format_compact_size(sz: u64) -> String {
+    if sz >= 1024 * 1024 {
+        format!("{:.1}M", sz as f64 / (1024.0 * 1024.0))
+    } else if sz >= 10_000 {
+        format!("{:.1}K", sz as f64 / 1024.0)
     } else {
-        n.to_string()
+        format!("{sz}B")
     }
 }
