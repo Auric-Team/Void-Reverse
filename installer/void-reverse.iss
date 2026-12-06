@@ -1,7 +1,8 @@
 ; Optional Inno Setup 6 script for CI/CD packaging of Void-Reverse
 #define MyAppName "Void-Reverse"
-#define MyAppVersion "0.2.2"
-#define MyAppPublisher "Void-Reverse"
+#define MyAppVersion "0.3.0"
+#define MyAppPublisher "Auric-Team"
+#define MyAppURL "https://github.com/Auric-Team/Void-Reverse"
 #define MyAppExeName "void-reverse.exe"
 
 [Setup]
@@ -9,6 +10,8 @@ AppId={{8E9D5C4A-4B21-4E53-9A42-6F1C2D8E01B9}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+AppSupportURL={#MyAppURL}
 DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
@@ -57,6 +60,18 @@ Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.dll\shell\VoidReve
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.so\shell\VoidReverse"; ValueType: string; ValueName: ""; ValueData: "Open with Void-Reverse"; Flags: uninsdeletekey; Tasks: ctxmenu
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.so\shell\VoidReverse"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"; Tasks: ctxmenu
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.so\shell\VoidReverse\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: ctxmenu
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.sys\shell\VoidReverse"; ValueType: string; ValueName: ""; ValueData: "Open with Void-Reverse"; Flags: uninsdeletekey; Tasks: ctxmenu
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.sys\shell\VoidReverse"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"; Tasks: ctxmenu
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.sys\shell\VoidReverse\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: ctxmenu
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.elf\shell\VoidReverse"; ValueType: string; ValueName: ""; ValueData: "Open with Void-Reverse"; Flags: uninsdeletekey; Tasks: ctxmenu
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.elf\shell\VoidReverse"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"; Tasks: ctxmenu
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.elf\shell\VoidReverse\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: ctxmenu
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.dylib\shell\VoidReverse"; ValueType: string; ValueName: ""; ValueData: "Open with Void-Reverse"; Flags: uninsdeletekey; Tasks: ctxmenu
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.dylib\shell\VoidReverse"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"; Tasks: ctxmenu
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.dylib\shell\VoidReverse\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: ctxmenu
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.bin\shell\VoidReverse"; ValueType: string; ValueName: ""; ValueData: "Open with Void-Reverse"; Flags: uninsdeletekey; Tasks: ctxmenu
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.bin\shell\VoidReverse"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"; Tasks: ctxmenu
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.bin\shell\VoidReverse\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: ctxmenu
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent

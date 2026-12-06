@@ -49,15 +49,29 @@ pub fn search_immediate(
             };
             let mut local = Vec::new();
             for insn in insns {
+                let mut token_match = false;
+                for raw_tok in insn
+                    .operands
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                {
+                    if raw_tok.is_empty() {
+                        continue;
+                    }
+                    if raw_tok.eq_ignore_ascii_case(&hex_lo)
+                        || raw_tok == hex_hi
+                        || (target_value.unsigned_abs() >= 10 && raw_tok == dec)
+                    {
+                        token_match = true;
+                        break;
+                    }
+                }
                 let hit = insn.immediate == Some(target_value)
                     || insn.immediate.is_some_and(|v| v as u64 == target_u64)
                     || insn
                         .mem_operand
                         .as_ref()
                         .is_some_and(|m| m.disp == target_value)
-                    || insn.operands.contains(&hex_lo)
-                    || insn.operands.contains(&hex_hi)
-                    || (target_value.abs() >= 10 && insn.operands.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').any(|tok| tok == dec));
+                    || token_match;
                 if hit {
                     let off = analysis.image.va_to_offset(insn.va).unwrap_or(0);
                     let sec = analysis
@@ -102,7 +116,8 @@ pub fn search_text(
     };
 
     let mut results = Vec::new();
-    let mut seen_va = rustc_hash::FxHashSet::default();
+    // Key by `(is_mapped, addr_or_offset)` so unmapped file offsets never collide with mapped VAs
+    let mut seen_keys: rustc_hash::FxHashSet<(bool, u64)> = rustc_hash::FxHashSet::default();
 
     // 1. Search extracted strings first (fast, includes exact VA + section)
     if let Some(a) = analysis {
@@ -110,9 +125,9 @@ pub fn search_text(
             let matched = if case_sensitive {
                 s.value.contains(&needle)
             } else {
-                s.value.to_ascii_lowercase().contains(&needle)
+                s.value.to_lowercase().contains(&query.to_lowercase())
             };
-            if matched && seen_va.insert(s.va) {
+            if matched && seen_keys.insert((true, s.va)) {
                 results.push(SearchMatch {
                     va: s.va,
                     file_offset: image.va_to_offset(s.va).unwrap_or(0),
@@ -128,7 +143,7 @@ pub fn search_text(
         }
     }
 
-    // 2. Fallback raw ASCII & UTF-16LE byte search across image data
+    // 2. Fallback raw UTF-8/ASCII & UTF-16LE byte search across image data
     let nbytes = needle.as_bytes();
     let data = &image.data;
     if nbytes.len() <= data.len() {
@@ -145,8 +160,13 @@ pub fn search_text(
                     .all(|(a, b)| a.to_ascii_lowercase() == *b)
             };
             if ok {
-                let va = image.offset_to_va(pos).unwrap_or(pos as u64);
-                if seen_va.insert(va) {
+                let mapped_va = image.offset_to_va(pos);
+                let dedup_key = match mapped_va {
+                    Some(mva) => (true, mva),
+                    None => (false, pos as u64),
+                };
+                if seen_keys.insert(dedup_key) {
+                    let va = mapped_va.unwrap_or(0);
                     let preview_end = (pos + 64).min(data.len());
                     let preview: String = data[pos..preview_end]
                         .iter()
@@ -160,7 +180,9 @@ pub fn search_text(
                             .section_at_offset(pos)
                             .map(|s| s.name.clone())
                             .unwrap_or_else(|| "<raw>".into()),
-                        function_va: analysis.and_then(|a| a.function_at(va)).map(|f| f.va),
+                        function_va: mapped_va
+                            .and_then(|mva| analysis.and_then(|a| a.function_at(mva)))
+                            .map(|f| f.va),
                         kind: SearchMatchKind::Text,
                         preview: format!("[RAW] \"{}\"", preview),
                     });
@@ -169,26 +191,52 @@ pub fn search_text(
         }
     }
 
-    // UTF-16LE raw scan
-    let utf16_len = nbytes.len() * 2;
+    // UTF-16LE raw scan supporting full Unicode (including BMP non-ASCII & surrogate pairs)
+    let utf16_units: Vec<u16> = if case_sensitive {
+        query.encode_utf16().collect()
+    } else {
+        query.to_lowercase().encode_utf16().collect()
+    };
+    let utf16_len = utf16_units.len().saturating_mul(2);
     if utf16_len > 0 && utf16_len <= data.len() && results.len() < max_results {
+        let fold_u16 = |cu: u16| -> u16 {
+            if cu <= 0x7F {
+                u16::from((cu as u8).to_ascii_lowercase())
+            } else if let Some(ch) = char::from_u32(u32::from(cu)) {
+                let mut lower = ch.to_lowercase();
+                match (lower.next(), lower.next()) {
+                    (Some(lch), None) if (lch as u32) <= 0xFFFF => lch as u16,
+                    _ => cu,
+                }
+            } else {
+                cu
+            }
+        };
         for pos in 0..=data.len() - utf16_len {
             if results.len() >= max_results {
                 break;
             }
             let mut ok = true;
-            for (k, &nb) in nbytes.iter().enumerate() {
-                let lo = data[pos + k * 2];
-                let hi = data[pos + k * 2 + 1];
-                let lo_cmp = if case_sensitive { lo } else { lo.to_ascii_lowercase() };
-                if hi != 0 || lo_cmp != nb {
+            for (k, &expected) in utf16_units.iter().enumerate() {
+                let actual = u16::from_le_bytes([data[pos + k * 2], data[pos + k * 2 + 1]]);
+                let cmp = if case_sensitive {
+                    actual
+                } else {
+                    fold_u16(actual)
+                };
+                if cmp != expected {
                     ok = false;
                     break;
                 }
             }
             if ok {
-                let va = image.offset_to_va(pos).unwrap_or(pos as u64);
-                if seen_va.insert(va) {
+                let mapped_va = image.offset_to_va(pos);
+                let dedup_key = match mapped_va {
+                    Some(mva) => (true, mva),
+                    None => (false, pos as u64),
+                };
+                if seen_keys.insert(dedup_key) {
+                    let va = mapped_va.unwrap_or(0);
                     results.push(SearchMatch {
                         va,
                         file_offset: pos,
@@ -196,7 +244,9 @@ pub fn search_text(
                             .section_at_offset(pos)
                             .map(|s| s.name.clone())
                             .unwrap_or_else(|| "<raw>".into()),
-                        function_va: analysis.and_then(|a| a.function_at(va)).map(|f| f.va),
+                        function_va: mapped_va
+                            .and_then(|mva| analysis.and_then(|a| a.function_at(mva)))
+                            .map(|f| f.va),
                         kind: SearchMatchKind::Text,
                         preview: format!("[UTF-16LE] \"{}\"", query),
                     });
@@ -205,7 +255,7 @@ pub fn search_text(
         }
     }
 
-    results.sort_by_key(|m| m.va);
+    results.sort_by_key(|m| (m.va, m.file_offset));
     results
 }
 

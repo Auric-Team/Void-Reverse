@@ -445,7 +445,15 @@ switch ($Suite) {
         }
     }
     "installer" {
-        $setupExe = "C:\Users\Abhi\Coding\projects\Void-Reverse\dist\Void-Reverse-Setup-0.1.0-x64.exe"
+        $repoRoot = Split-Path -Parent $PSScriptRoot
+        $cargoTomlPath = Join-Path $repoRoot "Cargo.toml"
+        $cargoText = Get-Content -Raw -Path $cargoTomlPath
+        $pkgVerMatch = [regex]::Match($cargoText, '(?ms)^\[package\].*?^\s*version\s*=\s*"([^"]+)"')
+        if (-not $pkgVerMatch.Success) {
+            throw "Failed to parse [package].version from $cargoTomlPath"
+        }
+        $pkgVer = $pkgVerMatch.Groups[1].Value
+        $setupExe = Join-Path $repoRoot "dist\Void-Reverse-Setup-$pkgVer-x64.exe"
         # 1. Updated main app showing spiral titlebar icon
         Invoke-SingleCapture -BinPath $primaryBin -ViewMode "split" -TabName "funcs" -DrawerName "" -ModalName "" `
             -FuncName $primaryFn -AobPat "" -ThemeName "" -FileName ($Prefix + "inst_app_titlebar.png") `

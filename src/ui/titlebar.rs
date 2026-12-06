@@ -1,10 +1,11 @@
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use gpui::{
     Context, FontWeight, Image, ImageFormat, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, PathBuilder, Styled, Window, WindowControlArea, canvas, div, img, point,
-    prelude::*, px,
+    ParentElement, PathBuilder, StatefulInteractiveElement, Styled, Window, WindowControlArea,
+    canvas, div, img, point, prelude::*, px,
 };
 
 fn app_icon_image() -> Arc<Image> {
@@ -26,14 +27,64 @@ use void_reverse::updater::{UpdateStage, UpdateStatus};
 pub const TITLEBAR_HEIGHT: f32 = 30.0;
 const CONTROL_BTN_WIDTH: f32 = 44.0;
 const CLOSE_HOVER_BG: u32 = 0xC42B1C;
+// Vibrant primary blue intentionally preserved across all themes for update availability pills.
 const UPDATE_BLUE_BG: u32 = 0x3A76F0;
 const UPDATE_BLUE_HOVER: u32 = 0x4C86F7;
 const UPDATE_BLUE_BORDER: u32 = 0x76A7FF;
-const UPDATE_DARK_PILL_BG: u32 = 0x20232B;
-const UPDATE_DARK_PILL_HOVER: u32 = 0x292D37;
-const UPDATE_DARK_PILL_BORDER: u32 = 0x353A46;
 const UPDATE_ARMED_BG: u32 = 0x1D396B;
 const UPDATE_ARMED_HOVER: u32 = 0x254885;
+
+// Measured X anchor per top-level menu bar button (indexed matching `ActiveMenu::BAR`).
+static MENU_LEFT_BITS: [AtomicU32; 8] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+
+fn menu_bar_index(menu: ActiveMenu) -> Option<usize> {
+    ActiveMenu::BAR.iter().position(|&m| m == menu)
+}
+
+fn fallback_menu_left(menu: ActiveMenu) -> f32 {
+    match menu {
+        ActiveMenu::File => 68.0,
+        ActiveMenu::Edit => 104.0,
+        ActiveMenu::Jump => 142.0,
+        ActiveMenu::Search => 186.0,
+        ActiveMenu::View => 238.0,
+        ActiveMenu::Analysis => 282.0,
+        ActiveMenu::Types => 344.0,
+        ActiveMenu::Options => 392.0,
+        ActiveMenu::None => 0.0,
+    }
+}
+
+fn store_menu_left(idx: usize, x: f32) {
+    if let Some(slot) = MENU_LEFT_BITS.get(idx)
+        && x.is_finite()
+        && x > 0.0
+    {
+        slot.store(x.to_bits(), Ordering::Relaxed);
+    }
+}
+
+fn measured_menu_left(menu: ActiveMenu) -> f32 {
+    if let Some(idx) = menu_bar_index(menu) {
+        let bits = MENU_LEFT_BITS[idx].load(Ordering::Relaxed);
+        if bits != 0 {
+            let x = f32::from_bits(bits);
+            if x.is_finite() && x > 0.0 {
+                return x;
+            }
+        }
+    }
+    fallback_menu_left(menu)
+}
 
 /// Custom dark native-hit-tested Windows titlebar with integrated IDE menu bar.
 ///
@@ -47,8 +98,15 @@ pub fn render_titlebar(
     let t = theme::p();
     let is_maximized = window.is_maximized();
     let active_menu = ws.state.active_menu;
+    let vw: f32 = window.viewport_size().width.into();
 
-    let breadcrumb = if let Some(analysis) = &ws.state.analysis {
+    // Estimate safe center drag breadcrumb char budget so GPUI never slices glyphs mid-stroke.
+    let approx_center_px = (vw - 445.0 - 290.0).max(0.0);
+    let max_bc_chars = ((approx_center_px / 6.3).floor() as usize).min(96);
+
+    let breadcrumb = if max_bc_chars < 10 {
+        String::new()
+    } else if let Some(analysis) = &ws.state.analysis {
         let mut s = format!(
             "{}  [{} \u{00B7} {}]",
             analysis.image.file_name,
@@ -62,9 +120,9 @@ pub fn render_titlebar(
             s.push_str("  \u{2014}  ");
             s.push_str(name);
         }
-        s
+        theme::truncate_ellipsis(&s, max_bc_chars)
     } else {
-        "Binary Analysis Workstation".to_string()
+        theme::truncate_ellipsis("Binary Analysis Workstation", max_bc_chars)
     };
 
     let update_pill = render_titlebar_update_control(ws, cx);
@@ -91,7 +149,7 @@ pub fn render_titlebar(
                 .gap(px(2.0))
                 .child(
                     div()
-                        .mr(px(6.0))
+                        .mr(px(8.0))
                         .flex()
                         .items_center()
                         .gap(px(6.0))
@@ -99,12 +157,14 @@ pub fn render_titlebar(
                             img(app_icon_image())
                                 .w(px(16.0))
                                 .h(px(16.0))
+                                .rounded(px(3.0))
                                 .flex_shrink_0(),
                         )
                         .child(
                             div()
-                                .font_family(theme::FONT_MONO)
-                                .text_size(px(10.5))
+                                .font_family(theme::FONT_UI)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(11.0))
                                 .text_color(c(t.text_primary))
                                 .whitespace_nowrap()
                                 .child("VOID"),
@@ -114,11 +174,13 @@ pub fn render_titlebar(
                     let is_open = active_menu == menu;
                     div()
                         .id(("menu-bar-item", i))
+                        .relative()
                         .h(px(22.0))
                         .px(px(7.0))
-                        .rounded(px(2.0))
+                        .rounded(px(theme::RADIUS_CONTROL))
                         .flex()
                         .items_center()
+                        .font_family(theme::FONT_UI)
                         .text_size(px(11.5))
                         .bg(if is_open {
                             c(t.bg_elevated)
@@ -132,6 +194,15 @@ pub fn render_titlebar(
                         })
                         .cursor_pointer()
                         .hover(|s| s.bg(c(t.bg_hover)).text_color(c(t.text_primary)))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
+                            if *hovered
+                                && this.state.active_menu != ActiveMenu::None
+                                && this.state.active_menu != menu
+                            {
+                                this.state.active_menu = menu;
+                                cx.notify();
+                            }
+                        }))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _ev, _w, cx| {
@@ -143,7 +214,23 @@ pub fn render_titlebar(
                                 cx.notify();
                             }),
                         )
-                        .child(menu.label())
+                        // Record exact anchor X for dropdown alignment across DPI scales
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .child(
+                                    canvas(
+                                        |_bounds, _window, _cx| (),
+                                        move |bounds, _state, _window, _cx| {
+                                            let ox: f32 = bounds.origin.x.into();
+                                            store_menu_left(i, ox);
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
+                        )
+                        .child(div().relative().child(menu.label()))
                 })),
         )
         // Center draggable caption region showing active binary + function
@@ -167,20 +254,25 @@ pub fn render_titlebar(
                         .items_center()
                         .justify_center()
                         .overflow_hidden()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .font_family(theme::FONT_MONO)
-                                .text_size(px(10.5))
-                                .text_color(c(t.text_muted))
-                                .child(breadcrumb),
-                        ),
+                        .when(!breadcrumb.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .font_family(if ws.state.analysis.is_some() {
+                                        theme::FONT_MONO
+                                    } else {
+                                        theme::FONT_UI
+                                    })
+                                    .text_size(px(10.5))
+                                    .text_color(c(t.text_muted))
+                                    .child(breadcrumb),
+                            )
+                        }),
                 ),
         )
-        // Top-right update pill (Check Updates / Downloading spinner / solid blue UPDATE ->)
+        // Top-right update capsule (Check Updates / Downloading spinner / solid blue UPDATE ->)
         .child(
             div()
                 .h_full()
@@ -232,12 +324,12 @@ pub fn render_titlebar(
                         .items_center()
                         .justify_center()
                         .hover(|s| s.bg(c(CLOSE_HOVER_BG)))
-                        .child(render_close_glyph()),
+                        .child(theme::render_close_x_glyph(10.0, t.text_primary)),
                 ),
         )
 }
 
-/// Renders the active dropdown menu overlay anchored below the menu bar.
+/// Renders the active dropdown menu overlay anchored below the measured menu bar button.
 pub fn render_menu_dropdown_overlay(
     ws: &VoidWorkspace,
     cx: &mut Context<VoidWorkspace>,
@@ -247,409 +339,418 @@ pub fn render_menu_dropdown_overlay(
         return None;
     }
     let t = theme::p();
+    let has_bin = ws.state.analysis.is_some();
+    let has_patches = !ws.state.annotations.patches.is_empty();
+    let can_undo = !ws.state.undo_stack.is_empty();
+    let can_redo = !ws.state.redo_stack.is_empty();
+    let can_back = !ws.state.nav_back.is_empty();
+    let can_fwd = !ws.state.nav_forward.is_empty();
 
-    let left_offset: f32 = match menu {
-        ActiveMenu::File => 58.0,
-        ActiveMenu::Edit => 94.0,
-        ActiveMenu::Jump => 132.0,
-        ActiveMenu::Search => 176.0,
-        ActiveMenu::View => 228.0,
-        ActiveMenu::Analysis => 272.0,
-        ActiveMenu::Types => 334.0,
-        ActiveMenu::Options => 382.0,
-        ActiveMenu::None => 0.0,
-    };
+    let left_offset = measured_menu_left(menu);
 
+    type MenuCallback = Box<dyn Fn(&mut VoidWorkspace, &mut Window, &mut Context<VoidWorkspace>)>;
     enum MenuEntry {
         Sep,
-        Action(
-            String,
-            &'static str,
-            bool,
-            Box<dyn Fn(&mut VoidWorkspace, &mut Window, &mut Context<VoidWorkspace>)>,
-        ),
+        Action {
+            label: String,
+            shortcut: &'static str,
+            checked: bool,
+            enabled: bool,
+            act: MenuCallback,
+        },
+    }
+
+    fn item(
+        label: impl Into<String>,
+        shortcut: &'static str,
+        checked: bool,
+        enabled: bool,
+        act: impl Fn(&mut VoidWorkspace, &mut Window, &mut Context<VoidWorkspace>) + 'static,
+    ) -> MenuEntry {
+        MenuEntry::Action {
+            label: label.into(),
+            shortcut,
+            checked,
+            enabled,
+            act: Box::new(act),
+        }
     }
 
     let items: Vec<MenuEntry> = match menu {
         ActiveMenu::File => vec![
-            MenuEntry::Action(
-                "Open Binary...".into(),
-                "Ctrl+O",
-                false,
-                Box::new(|w, _win, cx| w.open_binary_dialog(cx)),
-            ),
-            MenuEntry::Action(
-                "Load Project (.vrev / .voidproj)...".into(),
+            item("Open Binary...", "Ctrl+O", false, true, |w, _win, cx| {
+                w.open_binary_dialog(cx);
+            }),
+            item(
+                "Load Project (.vrev / .voidproj)...",
                 "",
                 false,
-                Box::new(|w, _win, cx| w.load_project_dialog(cx)),
+                true,
+                |w, _win, cx| {
+                    w.load_project_dialog(cx);
+                },
             ),
-            MenuEntry::Action(
-                "Save Project".into(),
-                "Ctrl+S",
+            item("Save Project", "Ctrl+S", false, has_bin, |w, _win, cx| {
+                w.save_project_dialog(cx);
+            }),
+            item(
+                "Save Project As...",
+                "Ctrl+Shift+S",
                 false,
-                Box::new(|w, _win, cx| w.save_project_dialog(cx)),
+                has_bin,
+                |w, _win, cx| {
+                    w.save_project_as_dialog(cx);
+                },
             ),
             MenuEntry::Sep,
-            MenuEntry::Action(
-                "Export Full Pseudo-C (.c)...".into(),
+            item(
+                "Export Full Pseudo-C (.c)...",
                 "Ctrl+Shift+E",
                 false,
-                Box::new(|w, _win, cx| w.export_all_c(cx)),
+                has_bin,
+                |w, _win, cx| w.export_all_c(cx),
             ),
-            MenuEntry::Action(
-                "Export Disassembly (.asm)...".into(),
+            item(
+                "Export C Header (.h)...",
                 "",
                 false,
-                Box::new(|w, _win, cx| w.export_disasm_asm(cx)),
+                has_bin,
+                |w, _win, cx| w.export_header_h_dialog(cx),
             ),
-            MenuEntry::Action(
-                "Export Symbols (.json)...".into(),
+            item(
+                "Export Disassembly (.asm)...",
                 "",
                 false,
-                Box::new(|w, _win, cx| w.export_symbols_json(cx)),
+                has_bin,
+                |w, _win, cx| w.export_disasm_asm(cx),
             ),
-            MenuEntry::Action(
-                "Export IDA Script (.idc)...".into(),
+            item(
+                "Export Symbols (.json)...",
                 "",
                 false,
-                Box::new(|w, _win, cx| w.export_ida_idc_dialog(cx)),
+                has_bin,
+                |w, _win, cx| w.export_symbols_json(cx),
             ),
-            MenuEntry::Action(
-                "Export Ghidra Script (.py)...".into(),
+            item(
+                "Export IDA Script (.idc)...",
                 "",
                 false,
-                Box::new(|w, _win, cx| w.export_ghidra_py_dialog(cx)),
+                has_bin,
+                |w, _win, cx| w.export_ida_idc_dialog(cx),
             ),
-            MenuEntry::Action(
-                "Export Patched Binary...".into(),
+            item(
+                "Export Ghidra Script (.py)...",
                 "",
                 false,
-                Box::new(|w, _win, cx| w.export_patched_binary(cx)),
+                has_bin,
+                |w, _win, cx| w.export_ghidra_py_dialog(cx),
+            ),
+            item(
+                "Export Patched Binary...",
+                "",
+                false,
+                has_bin && has_patches,
+                |w, _win, cx| w.export_patched_binary(cx),
             ),
             MenuEntry::Sep,
-            MenuEntry::Action(
-                "Exit".into(),
-                "Alt+F4",
-                false,
-                Box::new(|_w, _win, cx| cx.quit()),
-            ),
+            item("Exit", "Alt+F4", false, true, |_w, _win, cx| cx.quit()),
         ],
         ActiveMenu::Edit => vec![
-            MenuEntry::Action(
-                "Rename Symbol / Function...".into(),
+            item(
+                "Rename Symbol / Function...",
                 "N",
                 false,
-                Box::new(|w, win, cx| {
-                    let va = w.state.selected_func_va.unwrap_or(w.state.current_va);
-                    if va != 0 {
+                has_bin,
+                |w, win, cx| {
+                    if w.state.analysis.is_some() {
+                        let va = w.state.selected_func_va.unwrap_or(w.state.current_va);
                         w.open_modal(ActiveModal::Rename(va), win, cx);
                     }
-                }),
+                },
             ),
-            MenuEntry::Action(
-                "Set Function Prototype / Type...".into(),
+            item(
+                "Set Function Prototype / Type...",
                 "Y",
                 false,
-                Box::new(|w, win, cx| {
-                    let va = w.state.selected_func_va.unwrap_or(w.state.current_va);
-                    if va != 0 {
+                has_bin,
+                |w, win, cx| {
+                    if w.state.analysis.is_some() {
+                        let va = w.state.selected_func_va.unwrap_or(w.state.current_va);
                         w.open_modal(ActiveModal::Retype(va), win, cx);
                     }
-                }),
+                },
             ),
-            MenuEntry::Action(
-                "Inline Comment...".into(),
-                ";",
-                false,
-                Box::new(|w, win, cx| {
-                    if w.state.current_va != 0 {
-                        w.open_modal(ActiveModal::Comment(w.state.current_va), win, cx);
-                    }
-                }),
-            ),
-            MenuEntry::Action(
-                "Patch Bytes...".into(),
-                "Ctrl+E",
-                false,
-                Box::new(|w, win, cx| {
-                    if w.state.current_va != 0 {
-                        w.open_modal(ActiveModal::PatchBytes(w.state.current_va), win, cx);
-                    }
-                }),
-            ),
+            item("Inline Comment...", ";", false, has_bin, |w, win, cx| {
+                if w.state.analysis.is_some() {
+                    w.open_modal(ActiveModal::Comment(w.state.current_va), win, cx);
+                }
+            }),
+            item("Patch Bytes...", "Ctrl+E", false, has_bin, |w, win, cx| {
+                if w.state.analysis.is_some() {
+                    w.open_modal(ActiveModal::PatchBytes(w.state.current_va), win, cx);
+                }
+            }),
             MenuEntry::Sep,
-            MenuEntry::Action(
-                "Make Signature (SigMaker)".into(),
+            item(
+                "Make Signature (SigMaker)",
                 "",
                 false,
-                Box::new(|w, win, cx| {
-                    let va = w.state.current_va;
-                    if va != 0 {
+                has_bin,
+                |w, win, cx| {
+                    if w.state.analysis.is_some() {
+                        let va = w.state.current_va;
                         w.open_sigmaker(va, win, cx);
                     }
-                }),
+                },
             ),
-            MenuEntry::Action(
-                "Toggle Bookmark".into(),
-                "B",
-                false,
-                Box::new(|w, _win, cx| w.toggle_bookmark(w.state.current_va, cx)),
-            ),
+            item("Toggle Bookmark", "B", false, has_bin, |w, _win, cx| {
+                if w.state.analysis.is_some() {
+                    w.toggle_bookmark(w.state.current_va, cx);
+                }
+            }),
             MenuEntry::Sep,
-            MenuEntry::Action(
-                "Undo".into(),
-                "Ctrl+Z",
-                false,
-                Box::new(|w, _win, cx| w.undo(cx)),
-            ),
-            MenuEntry::Action(
-                "Redo".into(),
-                "Ctrl+Y",
-                false,
-                Box::new(|w, _win, cx| w.redo(cx)),
-            ),
+            item("Undo", "Ctrl+Z", false, can_undo, |w, _win, cx| {
+                w.undo(cx);
+            }),
+            item("Redo", "Ctrl+Y", false, can_redo, |w, _win, cx| {
+                w.redo(cx);
+            }),
         ],
         ActiveMenu::Jump => vec![
-            MenuEntry::Action(
-                "Jump to Address / Symbol...".into(),
+            item(
+                "Jump to Address / Symbol...",
                 "G",
                 false,
-                Box::new(|w, win, cx| w.open_modal(ActiveModal::GoTo, win, cx)),
+                has_bin,
+                |w, win, cx| w.open_modal(ActiveModal::GoTo, win, cx),
             ),
-            MenuEntry::Action(
-                "Jump to XREFs...".into(),
-                "X",
-                false,
-                Box::new(|w, win, cx| {
+            item("Jump to XREFs...", "X", false, has_bin, |w, win, cx| {
+                if w.state.analysis.is_some() {
                     let va = w.state.current_va;
-                    if va != 0 {
-                        w.open_modal(ActiveModal::Xrefs(va), win, cx);
-                    }
-                }),
-            ),
-            MenuEntry::Action(
-                "Jump to Entry Point".into(),
-                "",
-                false,
-                Box::new(|w, _win, cx| {
-                    if let Some(ep) = w.state.analysis.as_ref().map(|a| a.image.entry_point) {
-                        w.jump_to_va(ep, true, cx);
-                    }
-                }),
-            ),
+                    w.open_modal(ActiveModal::Xrefs(va), win, cx);
+                }
+            }),
+            item("Jump to Entry Point", "", false, has_bin, |w, _win, cx| {
+                if let Some(ep) = w.state.analysis.as_ref().map(|a| a.image.entry_point) {
+                    w.jump_to_va(ep, true, cx);
+                }
+            }),
             MenuEntry::Sep,
-            MenuEntry::Action(
-                "Navigate Back".into(),
+            item(
+                "Navigate Back",
                 "Esc / Alt+Left",
                 false,
-                Box::new(|w, _win, cx| w.nav_back(cx)),
+                can_back,
+                |w, _win, cx| w.nav_back(cx),
             ),
-            MenuEntry::Action(
-                "Navigate Forward".into(),
+            item(
+                "Navigate Forward",
                 "Alt+Right",
                 false,
-                Box::new(|w, _win, cx| w.nav_forward(cx)),
+                can_fwd,
+                |w, _win, cx| w.nav_forward(cx),
             ),
         ],
         ActiveMenu::Search => vec![
-            MenuEntry::Action(
-                "AOB / Byte Sequence...".into(),
+            item(
+                "AOB / Byte Sequence...",
                 "Alt+B",
                 false,
-                Box::new(|w, win, cx| w.open_modal(ActiveModal::AobScan, win, cx)),
+                has_bin,
+                |w, win, cx| w.open_modal(ActiveModal::AobScan, win, cx),
             ),
-            MenuEntry::Action(
-                "Text / String Search...".into(),
+            item(
+                "Text / String Search...",
                 "Alt+T",
                 false,
-                Box::new(|w, win, cx| w.open_modal(ActiveModal::TextSearch, win, cx)),
+                has_bin,
+                |w, win, cx| w.open_modal(ActiveModal::TextSearch, win, cx),
             ),
-            MenuEntry::Action(
-                "Immediate Value Search".into(),
+            item(
+                "Immediate Value Search",
                 "",
                 false,
-                Box::new(|w, win, cx| {
+                has_bin,
+                |w, win, cx| {
                     w.state.show_bottom = true;
                     w.state.bottom_tab = BottomTab::AobSearch;
                     w.state.search_mode = SearchMode::Immediate;
                     w.state.aob_input.focus.focus(win);
                     cx.notify();
-                }),
+                },
             ),
-            MenuEntry::Action(
-                "Instruction Mnemonic Search".into(),
+            item(
+                "Instruction Mnemonic Search",
                 "",
                 false,
-                Box::new(|w, win, cx| {
+                has_bin,
+                |w, win, cx| {
                     w.state.show_bottom = true;
                     w.state.bottom_tab = BottomTab::AobSearch;
                     w.state.search_mode = SearchMode::Instruction;
                     w.state.aob_input.focus.focus(win);
                     cx.notify();
-                }),
+                },
             ),
             MenuEntry::Sep,
-            MenuEntry::Action(
-                "Filter Navigator Sidebar".into(),
+            item(
+                "Filter Navigator Sidebar",
                 "Ctrl+F",
                 false,
-                Box::new(|w, win, cx| {
+                true,
+                |w, win, cx| {
                     w.state.show_sidebar = true;
                     w.state.sidebar_filter.focus.focus(win);
                     cx.notify();
-                }),
+                },
             ),
-            MenuEntry::Action(
-                "Command Palette...".into(),
-                "Ctrl+P",
-                false,
-                Box::new(|w, win, cx| w.open_modal(ActiveModal::CommandPalette, win, cx)),
-            ),
+            item("Command Palette...", "Ctrl+P", false, true, |w, win, cx| {
+                w.open_modal(ActiveModal::CommandPalette, win, cx);
+            }),
         ],
-        ActiveMenu::View => {
-            let mut v = vec![
-                MenuEntry::Action(
-                    "Overview".into(),
-                    "",
-                    ws.state.view_mode == ViewMode::Overview,
-                    Box::new(|w, _win, cx| {
-                        w.state.view_mode = ViewMode::Overview;
-                        cx.notify();
-                    }),
-                ),
-                MenuEntry::Action(
-                    "Split (Disasm + Decompile)".into(),
-                    "",
-                    ws.state.view_mode == ViewMode::Split,
-                    Box::new(|w, _win, cx| {
-                        w.state.view_mode = ViewMode::Split;
-                        cx.notify();
-                    }),
-                ),
-                MenuEntry::Action(
-                    "Disassembly".into(),
-                    "Tab",
-                    ws.state.view_mode == ViewMode::Disasm,
-                    Box::new(|w, _win, cx| {
-                        w.state.view_mode = ViewMode::Disasm;
-                        cx.notify();
-                    }),
-                ),
-                MenuEntry::Action(
-                    "Decompiler (Pseudo-C)".into(),
-                    "Tab",
-                    ws.state.view_mode == ViewMode::Decompile,
-                    Box::new(|w, _win, cx| {
-                        w.state.view_mode = ViewMode::Decompile;
-                        cx.notify();
-                    }),
-                ),
-                MenuEntry::Action(
-                    "Control Flow Graph".into(),
-                    "Space",
-                    ws.state.view_mode == ViewMode::Graph,
-                    Box::new(|w, _win, cx| {
-                        w.state.view_mode = ViewMode::Graph;
-                        cx.notify();
-                    }),
-                ),
-                MenuEntry::Action(
-                    "Call Graph".into(),
-                    "",
-                    ws.state.view_mode == ViewMode::CallGraph,
-                    Box::new(|w, _win, cx| {
-                        w.state.view_mode = ViewMode::CallGraph;
-                        cx.notify();
-                    }),
-                ),
-                MenuEntry::Action(
-                    "Hex Editor".into(),
-                    "",
-                    ws.state.view_mode == ViewMode::Hex,
-                    Box::new(|w, _win, cx| {
-                        w.state.view_mode = ViewMode::Hex;
-                        cx.notify();
-                    }),
-                ),
-                MenuEntry::Action(
-                    "Local Types / Structs".into(),
-                    "",
-                    ws.state.view_mode == ViewMode::Types,
-                    Box::new(|w, _win, cx| {
-                        w.state.view_mode = ViewMode::Types;
-                        cx.notify();
-                    }),
-                ),
-                MenuEntry::Sep,
-                MenuEntry::Action(
-                    "Navigator Sidebar".into(),
-                    "",
-                    ws.state.show_sidebar,
-                    Box::new(|w, _win, cx| {
-                        w.state.show_sidebar = !w.state.show_sidebar;
-                        cx.notify();
-                    }),
-                ),
-                MenuEntry::Action(
-                    "Inspector Dock".into(),
-                    "",
-                    ws.state.show_inspector,
-                    Box::new(|w, _win, cx| {
-                        w.state.show_inspector = !w.state.show_inspector;
-                        cx.notify();
-                    }),
-                ),
-                MenuEntry::Action(
-                    "Utility Drawer".into(),
-                    "",
-                    ws.state.show_bottom,
-                    Box::new(|w, _win, cx| {
-                        w.state.show_bottom = !w.state.show_bottom;
-                        cx.notify();
-                    }),
-                ),
-                MenuEntry::Action(
-                    "Binary Navigation Band".into(),
-                    "",
-                    ws.state.show_nav_band,
-                    Box::new(|w, _win, cx| {
-                        w.state.show_nav_band = !w.state.show_nav_band;
-                        cx.notify();
-                    }),
-                ),
-            ];
-            v.push(MenuEntry::Sep);
-            v.push(MenuEntry::Action(
-                "Reset Pane Layout".into(),
+        ActiveMenu::View => vec![
+            item(
+                "Overview",
                 "",
-                false,
-                Box::new(|w, _win, cx| {
-                    w.state.sidebar_width = 272.0;
-                    w.state.inspector_width = 280.0;
-                    w.state.drawer_height = 200.0;
-                    w.state.split_ratio = 0.5;
+                ws.state.view_mode == ViewMode::Overview,
+                true,
+                |w, _win, cx| {
+                    w.state.view_mode = ViewMode::Overview;
                     cx.notify();
-                }),
-            ));
-            v
-        }
-        ActiveMenu::Analysis => vec![
-            MenuEntry::Action(
-                "Re-analyze Binary".into(),
-                "",
-                false,
-                Box::new(|w, _win, cx| {
-                    if let Some(path) = w.state.analysis.as_ref().map(|a| a.image.path.clone()) {
-                        w.start_loading_binary(path, cx);
-                    }
-                }),
+                },
             ),
-            MenuEntry::Action(
-                "Demangle C++ / Rust / MSVC Names".into(),
+            item(
+                "Split (Disasm + Decompile)",
+                "",
+                ws.state.view_mode == ViewMode::Split,
+                true,
+                |w, _win, cx| {
+                    w.state.view_mode = ViewMode::Split;
+                    cx.notify();
+                },
+            ),
+            item(
+                "Disassembly",
+                "Tab",
+                ws.state.view_mode == ViewMode::Disasm,
+                true,
+                |w, _win, cx| {
+                    w.state.view_mode = ViewMode::Disasm;
+                    cx.notify();
+                },
+            ),
+            item(
+                "Decompiler (Pseudo-C)",
+                "Tab",
+                ws.state.view_mode == ViewMode::Decompile,
+                true,
+                |w, _win, cx| {
+                    w.state.view_mode = ViewMode::Decompile;
+                    cx.notify();
+                },
+            ),
+            item(
+                "Control Flow Graph",
+                "Space",
+                ws.state.view_mode == ViewMode::Graph,
+                true,
+                |w, _win, cx| {
+                    w.state.view_mode = ViewMode::Graph;
+                    cx.notify();
+                },
+            ),
+            item(
+                "Call Graph",
+                "",
+                ws.state.view_mode == ViewMode::CallGraph,
+                true,
+                |w, _win, cx| {
+                    w.state.view_mode = ViewMode::CallGraph;
+                    cx.notify();
+                },
+            ),
+            item(
+                "Hex Editor",
+                "",
+                ws.state.view_mode == ViewMode::Hex,
+                true,
+                |w, _win, cx| {
+                    w.state.view_mode = ViewMode::Hex;
+                    cx.notify();
+                },
+            ),
+            item(
+                "Local Types / Structs",
+                "",
+                ws.state.view_mode == ViewMode::Types,
+                true,
+                |w, _win, cx| {
+                    w.state.view_mode = ViewMode::Types;
+                    cx.notify();
+                },
+            ),
+            MenuEntry::Sep,
+            item(
+                "Navigator Sidebar",
+                "",
+                ws.state.show_sidebar,
+                true,
+                |w, _win, cx| {
+                    w.state.show_sidebar = !w.state.show_sidebar;
+                    cx.notify();
+                },
+            ),
+            item(
+                "Inspector Dock",
+                "",
+                ws.state.show_inspector,
+                true,
+                |w, _win, cx| {
+                    w.state.show_inspector = !w.state.show_inspector;
+                    cx.notify();
+                },
+            ),
+            item(
+                "Utility Drawer",
+                "",
+                ws.state.show_bottom,
+                true,
+                |w, _win, cx| {
+                    w.state.show_bottom = !w.state.show_bottom;
+                    cx.notify();
+                },
+            ),
+            item(
+                "Binary Navigation Band",
+                "",
+                ws.state.show_nav_band,
+                true,
+                |w, _win, cx| {
+                    w.state.show_nav_band = !w.state.show_nav_band;
+                    cx.notify();
+                },
+            ),
+            MenuEntry::Sep,
+            item("Reset Pane Layout", "", false, true, |w, _win, cx| {
+                w.state.sidebar_width = 272.0;
+                w.state.inspector_width = 280.0;
+                w.state.drawer_height = 200.0;
+                w.state.split_ratio = 0.5;
+                cx.notify();
+            }),
+        ],
+        ActiveMenu::Analysis => vec![
+            item("Re-analyze Binary", "", false, has_bin, |w, _win, cx| {
+                if let Some(path) = w.state.analysis.as_ref().map(|a| a.image.path.clone()) {
+                    w.start_loading_binary(path, cx);
+                }
+            }),
+            item(
+                "Demangle C++ / Rust / MSVC Names",
                 "",
                 ws.state.demangle_names,
-                Box::new(|w, _win, cx| {
+                true,
+                |w, _win, cx| {
                     w.state.demangle_names = !w.state.demangle_names;
                     w.state.recompute_sidebar_filter();
                     w.state.decompile_cache.clear();
@@ -658,112 +759,113 @@ pub fn render_menu_dropdown_overlay(
                         w.refresh_active_decompile(fva);
                     }
                     cx.notify();
-                }),
+                },
             ),
-            MenuEntry::Action(
-                "Synchronize Disasm & Decompile".into(),
+            item(
+                "Synchronize Disasm & Decompile",
                 "",
                 ws.state.sync_views,
-                Box::new(|w, _win, cx| {
+                true,
+                |w, _win, cx| {
                     w.state.sync_views = !w.state.sync_views;
                     cx.notify();
-                }),
+                },
             ),
             MenuEntry::Sep,
-            MenuEntry::Action(
-                "Open Names Table".into(),
-                "",
-                false,
-                Box::new(|w, _win, cx| {
-                    w.state.show_sidebar = true;
-                    w.state.sidebar_tab = SidebarTab::Names;
-                    cx.notify();
-                }),
-            ),
+            item("Open Names Table", "", false, has_bin, |w, _win, cx| {
+                w.state.show_sidebar = true;
+                w.state.sidebar_tab = SidebarTab::Names;
+                cx.notify();
+            }),
         ],
         ActiveMenu::Types => vec![
-            MenuEntry::Action(
-                "Open Local Types Manager".into(),
+            item(
+                "Open Local Types Manager",
                 "",
                 ws.state.view_mode == ViewMode::Types,
-                Box::new(|w, _win, cx| {
+                true,
+                |w, _win, cx| {
                     w.state.view_mode = ViewMode::Types;
                     cx.notify();
-                }),
+                },
             ),
-            MenuEntry::Action(
-                "Add C Struct / Enum...".into(),
-                "",
-                false,
-                Box::new(|w, win, cx| w.open_modal(ActiveModal::AddStruct, win, cx)),
-            ),
-            MenuEntry::Action(
-                "Edit Active Function Prototype...".into(),
+            item("Add C Struct / Enum...", "", false, true, |w, win, cx| {
+                w.open_modal(ActiveModal::AddStruct, win, cx);
+            }),
+            item(
+                "Edit Active Function Prototype...",
                 "Y",
                 false,
-                Box::new(|w, win, cx| {
-                    let va = w.state.selected_func_va.unwrap_or(w.state.current_va);
-                    if va != 0 {
+                has_bin,
+                |w, win, cx| {
+                    if w.state.analysis.is_some() {
+                        let va = w.state.selected_func_va.unwrap_or(w.state.current_va);
                         w.open_modal(ActiveModal::Retype(va), win, cx);
                     }
-                }),
+                },
             ),
         ],
         ActiveMenu::Options => {
             let mut v = Vec::new();
             for tid in ThemeId::ALL {
-                v.push(MenuEntry::Action(
+                v.push(item(
                     format!("Theme: {}", tid.label()),
                     "",
                     ws.state.theme == tid,
-                    Box::new(move |w, _win, cx| {
+                    true,
+                    move |w, _win, cx| {
                         w.set_theme(tid, cx);
-                    }),
+                    },
                 ));
             }
             v.push(MenuEntry::Sep);
-            v.push(MenuEntry::Action(
-                "Show Raw Instruction Bytes".into(),
+            v.push(item(
+                "Show Raw Instruction Bytes",
                 "",
                 ws.state.show_bytes_in_disasm,
-                Box::new(|w, _win, cx| {
+                true,
+                |w, _win, cx| {
                     w.state.show_bytes_in_disasm = !w.state.show_bytes_in_disasm;
                     cx.notify();
-                }),
+                },
             ));
-            v.push(MenuEntry::Action(
-                "Show Stack Pointer Delta".into(),
+            v.push(item(
+                "Show Stack Pointer Delta",
                 "",
                 ws.state.show_stack_delta,
-                Box::new(|w, _win, cx| {
+                true,
+                |w, _win, cx| {
                     w.state.show_stack_delta = !w.state.show_stack_delta;
                     cx.notify();
-                }),
+                },
             ));
             v.push(MenuEntry::Sep);
-            v.push(MenuEntry::Action(
-                "Check for Updates...".into(),
+            v.push(item(
+                "Check for Updates...",
                 "",
                 false,
-                Box::new(|w, win, cx| {
+                true,
+                |w, win, cx| {
                     w.open_update_modal_and_check(win, cx);
-                }),
+                },
             ));
-            v.push(MenuEntry::Action(
-                "Auto-Check for Updates".into(),
+            v.push(item(
+                "Auto-Check for Updates",
                 "",
                 ws.state.updater_config.auto_check_on_startup,
-                Box::new(|w, _win, cx| {
+                true,
+                |w, _win, cx| {
                     w.toggle_auto_check_updates(cx);
-                }),
+                },
             ));
-            v.push(MenuEntry::Action(
-                "Include Pre-Releases".into(),
+            v.push(item(
+                "Include Pre-Releases",
                 "",
                 ws.state.updater_config.allow_prereleases,
-                Box::new(|w, _win, cx| {
+                true,
+                |w, _win, cx| {
                     w.toggle_update_prereleases(cx);
-                }),
+                },
             ));
             v
         }
@@ -786,74 +888,106 @@ pub fn render_menu_dropdown_overlay(
                 div()
                     .id("menu-dropdown-panel")
                     .absolute()
-                    .top(px(0.0))
+                    .top(px(2.0))
                     .left(px(left_offset))
-                    .w(px(252.0))
-                    .py(px(4.0))
+                    .min_w(px(258.0))
+                    .p(px(4.0))
                     .bg(c(t.bg_panel))
                     .border_1()
                     .border_color(c(t.border))
-                    .rounded(px(2.0))
+                    .rounded(px(theme::RADIUS_MODAL))
+                    .shadow_lg()
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
                         cx.stop_propagation();
                     })
-                    .children(items.into_iter().enumerate().map(|(i, item)| match item {
+                    .children(items.into_iter().enumerate().map(|(i, entry)| match entry {
                         MenuEntry::Sep => div()
                             .h(px(1.0))
                             .my(px(4.0))
-                            .mx(px(8.0))
+                            .mx(px(6.0))
                             .bg(c(t.border_subtle))
                             .into_any_element(),
-                        MenuEntry::Action(label, shortcut, checked, act) => div()
-                            .id(("menu-act", i))
-                            .h(px(24.0))
-                            .px(px(10.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(c(t.bg_hover)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, window, cx| {
-                                    this.state.active_menu = ActiveMenu::None;
-                                    act(this, window, cx);
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .w(px(10.0))
-                                            .font_family(theme::FONT_MONO)
-                                            .text_size(px(10.0))
-                                            .text_color(c(t.accent))
-                                            .child(if checked { "\u{2713}" } else { "" }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(c(t.text_primary))
-                                            .whitespace_nowrap()
-                                            .child(label),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(theme::FONT_MONO)
-                                    .text_size(px(10.0))
-                                    .text_color(c(t.text_muted))
-                                    .child(shortcut),
-                            )
-                            .into_any_element(),
+                        MenuEntry::Action {
+                            label,
+                            shortcut,
+                            checked,
+                            enabled,
+                            act,
+                        } => {
+                            let row = div()
+                                .id(("menu-act", i))
+                                .h(px(25.0))
+                                .px(px(8.0))
+                                .rounded(px(theme::RADIUS_CONTROL))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(16.0))
+                                .font_family(theme::FONT_UI)
+                                .when(enabled, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.bg(c(t.bg_hover)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev, window, cx| {
+                                                this.state.active_menu = ActiveMenu::None;
+                                                act(this, window, cx);
+                                            }),
+                                        )
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .w(px(12.0))
+                                                .h(px(12.0))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(checked, |d| {
+                                                    d.child(theme::render_check_glyph(
+                                                        10.0,
+                                                        if enabled {
+                                                            t.accent
+                                                        } else {
+                                                            t.text_muted
+                                                        },
+                                                    ))
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(if enabled {
+                                                    c(t.text_primary)
+                                                } else {
+                                                    ca(t.text_muted, 0x99)
+                                                })
+                                                .whitespace_nowrap()
+                                                .child(label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(theme::FONT_MONO)
+                                        .text_size(px(9.5))
+                                        .text_color(if enabled {
+                                            c(t.text_muted)
+                                        } else {
+                                            ca(t.text_muted, 0x70)
+                                        })
+                                        .child(shortcut),
+                                );
+                            row.into_any_element()
+                        }
                     })),
             )
             .into_any_element(),
@@ -910,7 +1044,7 @@ fn render_titlebar_update_control(
             .h(px(21.0))
             .px(px(11.0))
             .flex_shrink_0()
-            .rounded(px(999.0))
+            .rounded(px(theme::RADIUS_PILL))
             .bg(c(UPDATE_BLUE_BG))
             .border_1()
             .border_color(ca(UPDATE_BLUE_BORDER, 0x66))
@@ -939,7 +1073,7 @@ fn render_titlebar_update_control(
             .h(px(21.0))
             .px(px(11.0))
             .flex_shrink_0()
-            .rounded(px(999.0))
+            .rounded(px(theme::RADIUS_PILL))
             .bg(c(UPDATE_BLUE_BG))
             .border_1()
             .border_color(ca(UPDATE_BLUE_BORDER, 0x66))
@@ -968,7 +1102,7 @@ fn render_titlebar_update_control(
             .h(px(21.0))
             .px(px(10.0))
             .flex_shrink_0()
-            .rounded(px(999.0))
+            .rounded(px(theme::RADIUS_PILL))
             .bg(c(UPDATE_ARMED_BG))
             .border_1()
             .border_color(ca(UPDATE_BLUE_BG, 0xCC))
@@ -1008,20 +1142,20 @@ fn render_titlebar_update_control(
                 .h(px(21.0))
                 .px(px(10.0))
                 .flex_shrink_0()
-                .rounded(px(999.0))
-                .bg(c(UPDATE_DARK_PILL_BG))
+                .rounded(px(theme::RADIUS_PILL))
+                .bg(c(t.bg_elevated))
                 .border_1()
-                .border_color(c(UPDATE_DARK_PILL_BORDER))
+                .border_color(c(t.border))
                 .flex()
                 .items_center()
                 .gap(px(6.0))
                 .font_family(theme::FONT_UI)
                 .font_weight(FontWeight::MEDIUM)
                 .text_size(px(10.5))
-                .text_color(c(0xE4E7EE))
+                .text_color(c(t.text_primary))
                 .whitespace_nowrap()
                 .cursor_pointer()
-                .hover(|s| s.bg(c(UPDATE_DARK_PILL_HOVER)))
+                .hover(|s| s.bg(c(t.bg_hover)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev, window, cx| {
@@ -1029,7 +1163,7 @@ fn render_titlebar_update_control(
                     }),
                 )
                 .child(label)
-                .child(render_spinner_glyph(0xA6AEBC))
+                .child(render_spinner_glyph(t.text_secondary))
                 .into_any_element()
         }
 
@@ -1038,20 +1172,20 @@ fn render_titlebar_update_control(
             .h(px(21.0))
             .px(px(10.0))
             .flex_shrink_0()
-            .rounded(px(999.0))
-            .bg(c(UPDATE_DARK_PILL_BG))
+            .rounded(px(theme::RADIUS_PILL))
+            .bg(c(t.bg_elevated))
             .border_1()
-            .border_color(c(UPDATE_DARK_PILL_BORDER))
+            .border_color(c(t.border))
             .flex()
             .items_center()
             .gap(px(6.0))
             .font_family(theme::FONT_UI)
             .font_weight(FontWeight::MEDIUM)
             .text_size(px(10.5))
-            .text_color(c(0xD5DAE4))
+            .text_color(c(t.text_primary))
             .whitespace_nowrap()
             .cursor_pointer()
-            .hover(|s| s.bg(c(UPDATE_DARK_PILL_HOVER)))
+            .hover(|s| s.bg(c(t.bg_hover)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, window, cx| {
@@ -1059,7 +1193,7 @@ fn render_titlebar_update_control(
                 }),
             )
             .child("Checking Updates")
-            .child(render_spinner_glyph(0x9AA2B1))
+            .child(render_spinner_glyph(t.text_secondary))
             .into_any_element(),
 
         UpdateStatus::Error { .. } => div()
@@ -1067,7 +1201,7 @@ fn render_titlebar_update_control(
             .h(px(21.0))
             .px(px(10.0))
             .flex_shrink_0()
-            .rounded(px(999.0))
+            .rounded(px(theme::RADIUS_PILL))
             .bg(ca(t.status_err, 0x1E))
             .border_1()
             .border_color(ca(t.status_err, 0x80))
@@ -1088,7 +1222,7 @@ fn render_titlebar_update_control(
                 }),
             )
             .child(render_refresh_glyph(t.status_err))
-            .child("Check Updates")
+            .child("Update Failed")
             .into_any_element(),
 
         UpdateStatus::Idle | UpdateStatus::UpToDate { .. } => div()
@@ -1096,7 +1230,7 @@ fn render_titlebar_update_control(
             .h(px(21.0))
             .px(px(10.0))
             .flex_shrink_0()
-            .rounded(px(999.0))
+            .rounded(px(theme::RADIUS_PILL))
             .bg(ca(t.bg_elevated, 0xB8))
             .border_1()
             .border_color(c(t.border_subtle))
@@ -1260,33 +1394,4 @@ fn render_refresh_glyph(color_hex: u32) -> impl IntoElement {
     .w(px(10.5))
     .h(px(10.5))
     .flex_shrink_0()
-}
-
-fn render_close_glyph() -> impl IntoElement {
-    let col = c(theme::p().text_primary);
-    canvas(
-        |_bounds, _window, _cx| (),
-        move |bounds, _state, window, _cx| {
-            let x0: f32 = bounds.origin.x.into();
-            let y0: f32 = bounds.origin.y.into();
-            let w: f32 = bounds.size.width.into();
-            let h: f32 = bounds.size.height.into();
-
-            let mut p1 = PathBuilder::stroke(px(1.2));
-            p1.move_to(point(px(x0 + 0.5), px(y0 + 0.5)));
-            p1.line_to(point(px(x0 + w - 0.5), px(y0 + h - 0.5)));
-            if let Ok(path) = p1.build() {
-                window.paint_path(path, col);
-            }
-
-            let mut p2 = PathBuilder::stroke(px(1.2));
-            p2.move_to(point(px(x0 + w - 0.5), px(y0 + 0.5)));
-            p2.line_to(point(px(x0 + 0.5), px(y0 + h - 0.5)));
-            if let Ok(path) = p2.build() {
-                window.paint_path(path, col);
-            }
-        },
-    )
-    .w(px(10.0))
-    .h(px(10.0))
 }

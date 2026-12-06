@@ -114,7 +114,14 @@ impl TypeDb {
     }
 
     pub fn with_standard_types(is_64bit: bool) -> Self {
+        Self::with_standard_types_for_target(is_64bit, false)
+    }
+
+    /// Populate standard C/Win32/POSIX types. When `is_windows_llp64` is true (PE targets),
+    /// `long` / `unsigned long` are 4 bytes per LLP64 instead of `ptr_size` (LP64).
+    pub fn with_standard_types_for_target(is_64bit: bool, is_windows_llp64: bool) -> Self {
         let ptr_size = if is_64bit { 8 } else { 4 };
+        let long_size = if is_windows_llp64 { 4 } else { ptr_size };
         let mut db = Self::new(ptr_size);
 
         // C / stdint primitives
@@ -129,8 +136,8 @@ impl TypeDb {
             ("unsigned short", 2, false, false),
             ("int", 4, true, false),
             ("unsigned int", 4, false, false),
-            ("long", ptr_size, true, false),
-            ("unsigned long", ptr_size, false, false),
+            ("long", long_size, true, false),
+            ("unsigned long", long_size, false, false),
             ("long long", 8, true, false),
             ("unsigned long long", 8, false, false),
             ("int8_t", 1, true, false),
@@ -337,7 +344,12 @@ impl TypeDb {
                 let count_str = s[bracket + 1..s.len() - 1].trim();
                 if let Ok(count) = parse_int_literal(count_str) {
                     let (es, ea) = self.size_align_inner(elem, visited)?;
-                    return Some((es.saturating_mul(count.max(0) as u32), ea));
+                    let cnt = if count <= 0 {
+                        0u32
+                    } else {
+                        u32::try_from(count).unwrap_or(u32::MAX)
+                    };
+                    return Some((es.saturating_mul(cnt), ea));
                 }
             }
         }
@@ -357,7 +369,8 @@ impl TypeDb {
                 TypeKind::Pointer { .. } => Some((self.ptr_size, self.ptr_size)),
                 TypeKind::Array { elem, count } => {
                     let (es, ea) = self.size_align_inner(elem, visited)?;
-                    Some((es.saturating_mul(*count as u32), ea))
+                    let cnt = u32::try_from(*count).unwrap_or(u32::MAX);
+                    Some((es.saturating_mul(cnt), ea))
                 }
                 TypeKind::Typedef { target } => self.size_align_inner(target, visited),
                 TypeKind::Struct { size, align, .. } | TypeKind::Union { size, align, .. } => {
@@ -376,12 +389,25 @@ impl TypeDb {
     }
 
     pub fn field_at_offset(&self, struct_name: &str, offset: u32) -> Option<&StructField> {
+        let mut visited = FxHashSet::default();
+        self.field_at_offset_inner(struct_name, offset, &mut visited)
+    }
+
+    fn field_at_offset_inner(
+        &self,
+        struct_name: &str,
+        offset: u32,
+        visited: &mut FxHashSet<String>,
+    ) -> Option<&StructField> {
         let clean = strip_type_qualifiers(struct_name)
             .trim_end_matches('*')
             .trim();
+        if !visited.insert(clean.to_string()) {
+            return None;
+        }
         let entry = self.get(clean)?;
         match &entry.kind {
-            TypeKind::Typedef { target } => self.field_at_offset(target, offset),
+            TypeKind::Typedef { target } => self.field_at_offset_inner(target, offset, visited),
             TypeKind::Struct { fields, .. } | TypeKind::Union { fields, .. } => fields
                 .iter()
                 .find(|f| offset >= f.offset && offset < f.offset.saturating_add(f.size.max(1))),
@@ -539,27 +565,26 @@ impl TypeDb {
             .trim()
             .to_string();
 
-        // Struct / Union (with optional leading `typedef`)
-        let is_typedef = s.starts_with("typedef ");
-        let body_src = if is_typedef {
-            s["typedef ".len()..].trim()
-        } else {
-            s.as_str()
+        // Struct / Union (with optional leading `typedef`, any ASCII/Unicode whitespace)
+        let (is_typedef, body_src) = match strip_kw_ws(&s, "typedef") {
+            Some(rest) => (true, rest),
+            None => (false, s.as_str()),
         };
 
-        if (body_src.starts_with("struct ") || body_src.starts_with("struct{")
-            || body_src.starts_with("union ") || body_src.starts_with("union{"))
-            && body_src.contains('{')
+        if let Some((is_union, after_kw)) = strip_kw_ws_or_brace(body_src, "struct")
+            .map(|rest| (false, rest))
+            .or_else(|| strip_kw_ws_or_brace(body_src, "union").map(|rest| (true, rest)))
+            .filter(|(_, rest)| rest.contains('{'))
         {
-            let is_union = body_src.starts_with("union");
-            let kw_len = if is_union { 5 } else { 6 };
-            let after_kw = body_src[kw_len..].trim();
             let open = after_kw
                 .find('{')
                 .ok_or_else(|| anyhow::anyhow!("missing '{{' in struct/union"))?;
             let close = after_kw
                 .rfind('}')
                 .ok_or_else(|| anyhow::anyhow!("missing '}}' in struct/union"))?;
+            if close < open {
+                bail!("malformed braces in struct/union declaration");
+            }
             let tag_name = after_kw[..open].trim();
             let body = &after_kw[open + 1..close];
             let tail = after_kw[close + 1..].trim().trim_end_matches(';').trim();
@@ -603,16 +628,16 @@ impl TypeDb {
         }
 
         // Enum
-        if (body_src.starts_with("enum ") || body_src.starts_with("enum{"))
-            && body_src.contains('{')
-        {
-            let after_kw = body_src[4..].trim();
+        if let Some(after_kw) = strip_kw_ws_or_brace(body_src, "enum").filter(|r| r.contains('{')) {
             let open = after_kw
                 .find('{')
                 .ok_or_else(|| anyhow::anyhow!("missing '{{' in enum"))?;
             let close = after_kw
                 .rfind('}')
                 .ok_or_else(|| anyhow::anyhow!("missing '}}' in enum"))?;
+            if close < open {
+                bail!("malformed braces in enum declaration");
+            }
             let tag_name = after_kw[..open].trim();
             let body = &after_kw[open + 1..close];
             let tail = after_kw[close + 1..].trim().trim_end_matches(';').trim();
@@ -695,7 +720,9 @@ impl TypeDb {
             TypeKind::Array { elem, count } => {
                 format!("typedef {} {}[{}];", elem, entry.name, count)
             }
-            TypeKind::Typedef { target } => format!("typedef {} {};", target, entry.name),
+            TypeKind::Typedef { target } => {
+                format!("typedef {};", format_c_typed_ident(target, &entry.name))
+            }
             TypeKind::Struct {
                 fields,
                 packed,
@@ -712,8 +739,10 @@ impl TypeDb {
                 );
                 for f in fields {
                     s.push_str(&format!(
-                        "    {} {}; // +0x{:02X} ({}B)\n",
-                        f.type_name, f.name, f.offset, f.size
+                        "    {}; // +0x{:02X} ({}B)\n",
+                        format_c_typed_ident(&f.type_name, &f.name),
+                        f.offset,
+                        f.size
                     ));
                 }
                 s.push_str("};");
@@ -722,7 +751,11 @@ impl TypeDb {
             TypeKind::Union { fields, size, .. } => {
                 let mut s = format!("/* size: 0x{:X} ({} bytes) */\nunion {} {{\n", size, size, entry.name);
                 for f in fields {
-                    s.push_str(&format!("    {} {}; // +0x00 ({}B)\n", f.type_name, f.name, f.size));
+                    s.push_str(&format!(
+                        "    {}; // +0x00 ({}B)\n",
+                        format_c_typed_ident(&f.type_name, &f.name),
+                        f.size
+                    ));
                 }
                 s.push_str("};");
                 s
@@ -748,7 +781,7 @@ impl TypeDb {
                     .unwrap_or_default();
                 let mut pstr: Vec<String> = params
                     .iter()
-                    .map(|p| format!("{} {}", p.type_name, p.name))
+                    .map(|p| format_c_typed_ident(&p.type_name, &p.name))
                     .collect();
                 if *variadic {
                     pstr.push("...".to_string());
@@ -815,7 +848,7 @@ pub fn parse_function_prototype(input: &str) -> Result<ParsedPrototype> {
     let mut variadic = false;
 
     if !params_str.is_empty() && params_str != "void" {
-        for (idx, part) in params_str.split(',').enumerate() {
+        for (idx, part) in split_params_paren_aware(params_str).into_iter().enumerate() {
             let p = part.trim();
             if p.is_empty() {
                 continue;
@@ -846,26 +879,87 @@ pub fn parse_function_prototype(input: &str) -> Result<ParsedPrototype> {
     })
 }
 
+fn format_c_typed_ident(ty: &str, name: &str) -> String {
+    let t = ty.trim();
+    if let Some(lb) = t.find('[') {
+        if t.ends_with(']') {
+            let base = t[..lb].trim_end();
+            let suffix = &t[lb..];
+            return format!("{base} {name}{suffix}");
+        }
+    }
+    format!("{t} {name}")
+}
+
+fn strip_kw_ws<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(kw)?;
+    let first = rest.chars().next()?;
+    if first.is_whitespace() {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+fn strip_kw_ws_or_brace<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(kw)?;
+    let first = rest.chars().next()?;
+    if first.is_whitespace() || first == '{' {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+fn split_params_paren_aware(params: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in params.char_indices() {
+        match ch {
+            '(' => paren = paren.saturating_add(1),
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket = bracket.saturating_add(1),
+            ']' => bracket = bracket.saturating_sub(1),
+            ',' if paren == 0 && bracket == 0 => {
+                parts.push(&params[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&params[start..]);
+    parts
+}
+
 fn align_up(v: u32, align: u32) -> u32 {
     if align <= 1 {
         return v;
     }
-    (v + (align - 1)) & !(align - 1)
+    if align.is_power_of_two() {
+        let mask = align - 1;
+        v.checked_add(mask).map_or(u32::MAX & !mask, |x| x & !mask)
+    } else {
+        let rem = v % align;
+        if rem == 0 {
+            v
+        } else {
+            v.saturating_add(align - rem)
+        }
+    }
 }
 
 fn strip_type_qualifiers(raw: &str) -> &str {
     let mut s = raw.trim();
     loop {
-        if let Some(rest) = s.strip_prefix("const ") {
-            s = rest.trim();
-        } else if let Some(rest) = s.strip_prefix("volatile ") {
-            s = rest.trim();
-        } else if let Some(rest) = s.strip_prefix("struct ") {
-            s = rest.trim();
-        } else if let Some(rest) = s.strip_prefix("union ") {
-            s = rest.trim();
-        } else if let Some(rest) = s.strip_prefix("enum ") {
-            s = rest.trim();
+        if let Some(rest) = strip_kw_ws(s, "const")
+            .or_else(|| strip_kw_ws(s, "volatile"))
+            .or_else(|| strip_kw_ws(s, "struct"))
+            .or_else(|| strip_kw_ws(s, "union"))
+            .or_else(|| strip_kw_ws(s, "enum"))
+        {
+            s = rest;
         } else {
             break;
         }
@@ -876,7 +970,19 @@ fn strip_type_qualifiers(raw: &str) -> &str {
 fn parse_int_literal(s: &str) -> Result<i64> {
     let t = s.trim();
     if let Some(neg) = t.strip_prefix('-') {
-        return Ok(-parse_int_literal(neg)?);
+        let nt = neg.trim();
+        let mag = if let Some(hex) = nt.strip_prefix("0x").or_else(|| nt.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16)?
+        } else {
+            nt.parse::<u64>()?
+        };
+        if mag == (i64::MAX as u64) + 1 {
+            return Ok(i64::MIN);
+        }
+        let signed = i64::try_from(mag)?;
+        return signed
+            .checked_neg()
+            .ok_or_else(|| anyhow::anyhow!("integer literal overflow: {t}"));
     }
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         Ok(i64::from_str_radix(hex, 16)?)
@@ -946,9 +1052,11 @@ fn strip_c_comments(src: &str) -> String {
                 i += 1;
             }
             i = (i + 2).min(bytes.len());
+        } else if let Some(ch) = src[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
         } else {
-            out.push(bytes[i] as char);
-            i += 1;
+            break;
         }
     }
     out

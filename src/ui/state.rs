@@ -3,12 +3,13 @@ use std::sync::Arc;
 use crossbeam_channel::Receiver;
 use gpui::{FocusHandle, UniformListScrollHandle};
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 
 use crate::ui::text_input::TextInputState;
 use crate::ui::theme::ThemeId;
 use void_reverse::core::types::{
-    AnalysisProgress, AnalysisResult, AobMatch, BasicBlock, BytePatch, EdgeKind, FunctionInfo,
-    Instruction, ProjectAnnotations, StringEntry, SymbolInfo,
+    AnalysisProgress, AnalysisResult, AobMatch, BasicBlock, BinaryImage, BytePatch, EdgeKind,
+    FunctionInfo, Instruction, ProjectAnnotations, StringEntry, SymbolInfo,
 };
 use void_reverse::decompiler::DecompiledFunction;
 use void_reverse::updater::{
@@ -381,7 +382,7 @@ pub struct GraphLayout {
     pub total_height: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecentBinary {
     pub path: String,
     pub name: String,
@@ -411,6 +412,7 @@ pub enum BgEvent {
     AobFinished(Result<Vec<AobMatch>, String>),
     ExportProgress(f32, String),
     ExportFinished(Result<(String, usize, u64), String>),
+    StatusToast(Result<String, String>),
     UpdateCheckFinished {
         outcome: UpdateCheckOutcome,
         manual: bool,
@@ -436,8 +438,10 @@ pub enum BgEvent {
 
 pub struct WorkspaceState {
     pub analysis: Option<Arc<AnalysisResult>>,
+    pub original_image: Option<Arc<BinaryImage>>,
     pub annotations: ProjectAnnotations,
     pub project_path: Option<String>,
+    pub pending_project_to_load: Option<(String, ProjectAnnotations)>,
     pub dirty_project: bool,
 
     // Theme & Workstation Layout Preferences
@@ -550,6 +554,7 @@ pub struct WorkspaceState {
     pub modal_selected_idx: usize,
     pub sigmaker_pattern: String,
     pub sigmaker_matches: usize,
+    pub sigmaker_error: Option<String>,
     pub recent_files: Vec<RecentBinary>,
     pub root_focus: FocusHandle,
     pub pending_launch: Option<LaunchOptions>,
@@ -713,6 +718,34 @@ impl WorkspaceState {
                         builtin: entry.is_builtin,
                     });
                 }
+                TypeKind::Typedef { target } => {
+                    let sz = db
+                        .size_of(&entry.name)
+                        .or_else(|| db.size_of(target))
+                        .unwrap_or(0) as usize;
+                    let al = db
+                        .align_of(&entry.name)
+                        .or_else(|| db.align_of(target))
+                        .unwrap_or(1)
+                        .max(1) as usize;
+                    let raw_c = db
+                        .format_c_decl(&entry.name)
+                        .unwrap_or_else(|| format!("typedef {target} {};", entry.name));
+                    out.push(LocalTypeDef {
+                        name: entry.name.clone(),
+                        kind: "typedef".to_string(),
+                        size: sz,
+                        align: al,
+                        fields: vec![LocalTypeField {
+                            name: entry.name.clone(),
+                            ty: target.clone(),
+                            offset: 0,
+                            size: sz,
+                        }],
+                        raw_c,
+                        builtin: entry.is_builtin,
+                    });
+                }
                 _ => {}
             }
         }
@@ -735,7 +768,7 @@ impl WorkspaceState {
         if let Some(&idx) = analysis.func_index_by_va.get(&va)
             && let Some(f) = analysis.functions.get(idx)
         {
-            return Some(f.name.clone());
+            return Some(f.display_name(self.demangle_names).to_string());
         }
         if let Some(&idx) = self.export_by_va.get(&va)
             && let Some(s) = analysis.image.exports.get(idx)
@@ -991,6 +1024,7 @@ impl WorkspaceState {
         }
         let sort_field = self.sort_field;
         let sort_asc = self.sort_asc;
+        let demangle = self.demangle_names;
         let renames = &self.annotations.renames;
         self.filtered_func_indices.sort_by(|&a, &b| {
             let fa = &analysis.functions[a];
@@ -1000,8 +1034,14 @@ impl WorkspaceState {
                 SortField::Size => fa.size.cmp(&fb.size),
                 SortField::Xrefs => fa.callers.len().cmp(&fb.callers.len()),
                 SortField::Name => {
-                    let na = renames.get(&fa.va).unwrap_or(&fa.name);
-                    let nb = renames.get(&fb.va).unwrap_or(&fb.name);
+                    let na = renames
+                        .get(&fa.va)
+                        .map(String::as_str)
+                        .unwrap_or_else(|| fa.display_name(demangle));
+                    let nb = renames
+                        .get(&fb.va)
+                        .map(String::as_str)
+                        .unwrap_or_else(|| fb.display_name(demangle));
                     na.to_ascii_lowercase().cmp(&nb.to_ascii_lowercase())
                 }
             };
@@ -1020,7 +1060,6 @@ impl WorkspaceState {
                 }
             }
         }
-        let demangle = self.demangle_names;
         self.filtered_export_indices.sort_by(|&a, &b| {
             let sa = &analysis.image.exports[a];
             let sb = &analysis.image.exports[b];
@@ -1049,21 +1088,41 @@ impl WorkspaceState {
             if sort_asc { ord } else { ord.reverse() }
         });
 
-        // Imports
-        for (i, s) in analysis.image.imports.iter().enumerate() {
+        // Imports (regular IAT entries + delayed imports indexed at `imports.len()..`)
+        let regular_imp_len = analysis.image.imports.len();
+        for (i, s) in analysis
+            .image
+            .imports
+            .iter()
+            .chain(analysis.image.delayed_imports.iter())
+            .enumerate()
+        {
             if q.is_empty() {
                 self.filtered_import_indices.push(i);
             } else {
-                let name = s.name.to_ascii_lowercase();
+                let disp = s.display_name(demangle).to_ascii_lowercase();
+                let raw = s.name.to_ascii_lowercase();
                 let lib = s.library.as_deref().unwrap_or("").to_ascii_lowercase();
-                if name.contains(&q) || lib.contains(&q) {
+                let va_hex = format!("{:x}", s.va);
+                if disp.contains(&q)
+                    || raw.contains(&q)
+                    || lib.contains(&q)
+                    || (!hex_q.is_empty() && va_hex.contains(hex_q))
+                {
                     self.filtered_import_indices.push(i);
                 }
             }
         }
+        let import_at = |idx: usize| -> &SymbolInfo {
+            if idx < regular_imp_len {
+                &analysis.image.imports[idx]
+            } else {
+                &analysis.image.delayed_imports[idx - regular_imp_len]
+            }
+        };
         self.filtered_import_indices.sort_by(|&a, &b| {
-            let sa = &analysis.image.imports[a];
-            let sb = &analysis.image.imports[b];
+            let sa = import_at(a);
+            let sb = import_at(b);
             let ord = match sort_field {
                 SortField::Va => sa.va.cmp(&sb.va),
                 SortField::Size => sa.size.cmp(&sb.size),
@@ -1073,9 +1132,9 @@ impl WorkspaceState {
                     .map_or(0, Vec::len)
                     .cmp(&analysis.xrefs_to.get(&sb.va).map_or(0, Vec::len)),
                 SortField::Name => sa
-                    .name
+                    .display_name(demangle)
                     .to_ascii_lowercase()
-                    .cmp(&sb.name.to_ascii_lowercase()),
+                    .cmp(&sb.display_name(demangle).to_ascii_lowercase()),
             };
             if sort_asc { ord } else { ord.reverse() }
         });
@@ -1156,13 +1215,15 @@ impl WorkspaceState {
         }
         for f in &analysis.functions {
             if !f.name.starts_with("sub_") && seen.insert(f.va) {
+                let disp = f.display_name(demangle);
                 if q.is_empty()
+                    || disp.to_ascii_lowercase().contains(&q)
                     || f.name.to_ascii_lowercase().contains(&q)
                     || format!("{:x}", f.va).contains(hex_q)
                 {
                     self.filtered_name_entries.push(NameEntry {
                         va: f.va,
-                        name: f.name.clone(),
+                        name: disp.to_string(),
                         tag: "SYM",
                         is_custom: false,
                     });
@@ -1283,7 +1344,10 @@ pub fn parse_c_struct_def(src: &str) -> Option<LocalTypeDef> {
             last.remove(0);
         }
         let (field_name, array_len) = if let Some(lb) = last.find('[') {
-            let rb = last.find(']').unwrap_or(last.len());
+            let rb = last[lb + 1..]
+                .find(']')
+                .map(|rel| lb + 1 + rel)
+                .unwrap_or(last.len());
             let cnt = last[lb + 1..rb].trim().parse::<usize>().unwrap_or(1).max(1);
             (last[..lb].to_string(), cnt)
         } else {

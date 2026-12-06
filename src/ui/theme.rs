@@ -1,9 +1,20 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use gpui::{Rgba, rgb, rgba};
+use gpui::{IntoElement, PathBuilder, Rgba, Styled, canvas, point, px, rgb, rgba};
+use void_reverse::core::types::Architecture;
 
 pub const FONT_UI: &str = "Segoe UI";
 pub const FONT_MONO: &str = "Consolas";
+
+// Unified corner radius scale across Void-Reverse chrome & surfaces
+#[allow(dead_code)]
+pub const RADIUS_BADGE: f32 = 2.0;
+#[allow(dead_code)]
+pub const RADIUS_CONTROL: f32 = 4.0;
+#[allow(dead_code)]
+pub const RADIUS_MODAL: f32 = 6.0;
+#[allow(dead_code)]
+pub const RADIUS_PILL: f32 = 999.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -113,170 +124,172 @@ pub const PALETTE_CARBON: ThemePalette = ThemePalette {
     bg_base: 0x111215,
     bg_surface: 0x16181D,
     bg_panel: 0x191B20,
-    bg_elevated: 0x20232A,
-    bg_hover: 0x262A33,
-    bg_selected: 0x233042,
-    bg_sync: 0x1C2532,
-    bg_token_hl: 0x2D394A,
-    bg_row_alt: 0x14161A,
+    bg_elevated: 0x20232B,
+    bg_hover: 0x272B35,
+    bg_selected: 0x233246,
+    bg_sync: 0x1C2634,
+    bg_token_hl: 0x2F3D50,
+    bg_row_alt: 0x14161B,
 
-    border: 0x2A2E38,
-    border_subtle: 0x1F222A,
+    border: 0x2B303B,
+    border_subtle: 0x20242C,
     border_active: 0x5E97D1,
 
-    text_primary: 0xDCDEE4,
-    text_secondary: 0x959CA9,
-    text_muted: 0x616876,
+    text_primary: 0xE2E5EC,
+    text_secondary: 0xA1A8B6,
+    text_muted: 0x7D8596,
 
     accent: 0x6BA4DC,
-    accent_dim: 0x1C2B3B,
-    accent_warm: 0xD4A259,
+    accent_dim: 0x1C2D3F,
+    accent_warm: 0xD8A860,
 
-    syn_address: 0x6D7484,
-    syn_bytes: 0x565D6C,
-    syn_ctrl: 0xD47D8B,
-    syn_load_store: 0x7BA6D6,
-    syn_arith: 0xA996D6,
-    syn_register: 0xD2AA6E,
-    syn_immediate: 0x7BB88F,
-    syn_string: 0x9AB87A,
-    syn_symbol: 0x78B4C8,
-    syn_comment: 0x6E7685,
-    syn_keyword: 0xC988A4,
-    syn_type: 0x7AA6C9,
-    syn_operator: 0x9CA3B2,
-    syn_punct: 0x6A7180,
-    syn_label: 0xD4A65A,
+    syn_address: 0x828B9E,
+    syn_bytes: 0x747C8F,
+    syn_ctrl: 0xD98492,
+    syn_load_store: 0x7FAAD9,
+    syn_arith: 0xAE9CD9,
+    syn_register: 0xD6B076,
+    syn_immediate: 0x80BE95,
+    syn_string: 0x9FBD80,
+    syn_symbol: 0x7EB8CC,
+    syn_comment: 0x7E8899,
+    syn_keyword: 0xCE8FA9,
+    syn_type: 0x80ACCC,
+    syn_operator: 0xA4ABB9,
+    syn_punct: 0x7C8496,
+    syn_label: 0xD9AC62,
 
-    status_ok: 0x6EAA82,
-    status_warn: 0xD4A259,
-    status_err: 0xCF6A6A,
-    edge_true: 0x63A679,
-    edge_false: 0xC96464,
-    edge_uncond: 0x6498CC,
-    edge_indirect: 0x9E88C9,
+    status_ok: 0x72B086,
+    status_warn: 0xD8A860,
+    status_err: 0xD47272,
+    edge_true: 0x67AC7D,
+    edge_false: 0xCE6A6A,
+    edge_uncond: 0x689CD0,
+    edge_indirect: 0xA38DCE,
 
-    nav_func: 0x4879AD,
-    nav_export: 0x5CA3B8,
-    nav_thunk: 0x8F72B8,
-    nav_string: 0x6D9966,
-    nav_data: 0x8F7C54,
-    nav_unexplored: 0x24272F,
-    nav_cursor: 0xE5B85C,
+    nav_func: 0x4A7DB2,
+    nav_export: 0x5DA6BC,
+    nav_thunk: 0x9276BC,
+    nav_string: 0x6F9D68,
+    nav_data: 0x948058,
+    nav_unexplored: 0x22262E,
+    nav_cursor: 0xE8BC60,
 };
 
 pub const PALETTE_IDA_DARK: ThemePalette = ThemePalette {
-    bg_titlebar: 0x171717,
-    bg_base: 0x1E1E1E,
-    bg_surface: 0x252526,
+    bg_titlebar: 0x161616,
+    bg_base: 0x1D1D1D,
+    bg_surface: 0x242425,
     bg_panel: 0x282829,
-    bg_elevated: 0x333335,
-    bg_hover: 0x3A3A3D,
-    bg_selected: 0x264463,
-    bg_sync: 0x23384D,
-    bg_token_hl: 0x454026,
+    bg_elevated: 0x323234,
+    bg_hover: 0x3B3B3E,
+    // Warm amber-slate selection harmonizing with gold accent (no cold-blue clash)
+    bg_selected: 0x3D3524,
+    bg_sync: 0x302B1E,
+    bg_token_hl: 0x4A4326,
     bg_row_alt: 0x212122,
 
-    border: 0x3C3C3E,
-    border_subtle: 0x2E2E30,
-    border_active: 0x5DA9E9,
+    border: 0x3D3D40,
+    border_subtle: 0x2F2F31,
+    border_active: 0xD9B15F,
 
-    text_primary: 0xDCDCDC,
-    text_secondary: 0xA4A4A4,
-    text_muted: 0x727272,
+    text_primary: 0xE2E2E2,
+    text_secondary: 0xACACAC,
+    text_muted: 0x8C8C8C,
 
     accent: 0xE0B866,
     accent_dim: 0x3A311E,
-    accent_warm: 0xE5C07B,
+    accent_warm: 0xE8C47E,
 
-    syn_address: 0x86909C,
-    syn_bytes: 0x6E6E6E,
-    syn_ctrl: 0xD58BD0,
-    syn_load_store: 0x5DA9E9,
+    syn_address: 0x969FA9,
+    syn_bytes: 0x838383,
+    syn_ctrl: 0xD892D3,
+    syn_load_store: 0x68B0EC,
     syn_arith: 0x9CDCFE,
-    syn_register: 0xE0D49B,
+    syn_register: 0xE3D79F,
     syn_immediate: 0xB5CEA8,
     syn_string: 0xCE9178,
-    syn_symbol: 0x4EC9B0,
-    syn_comment: 0x6A9955,
-    syn_keyword: 0x569CD6,
-    syn_type: 0x4EC9B0,
-    syn_operator: 0xC0C0C0,
-    syn_punct: 0x888888,
-    syn_label: 0xE2C07A,
+    syn_symbol: 0x56CFB6,
+    syn_comment: 0x7AA665,
+    syn_keyword: 0x62A3DC,
+    syn_type: 0x56CFB6,
+    syn_operator: 0xC4C4C4,
+    syn_punct: 0x929292,
+    syn_label: 0xE5C37E,
 
-    status_ok: 0x6A9955,
+    status_ok: 0x76A860,
     status_warn: 0xE0B866,
-    status_err: 0xD96C6C,
-    edge_true: 0x62B072,
-    edge_false: 0xD96C6C,
-    edge_uncond: 0x5DA9E9,
-    edge_indirect: 0xC586C0,
+    status_err: 0xDC7272,
+    edge_true: 0x68B478,
+    edge_false: 0xDC7272,
+    edge_uncond: 0xD9B15F,
+    edge_indirect: 0xC88CC3,
 
-    nav_func: 0x4F8BC4,
-    nav_export: 0x4EC9B0,
-    nav_thunk: 0xB07CC0,
+    nav_func: 0x548FC8,
+    nav_export: 0x52CCB3,
+    nav_thunk: 0xB480C4,
     nav_string: 0xCE9178,
-    nav_data: 0xA8925C,
-    nav_unexplored: 0x323234,
-    nav_cursor: 0xF0CA5E,
+    nav_data: 0xB29B62,
+    nav_unexplored: 0x313133,
+    nav_cursor: 0xF2CC60,
 };
 
 pub const PALETTE_BINJA: ThemePalette = ThemePalette {
-    bg_titlebar: 0x14181E,
-    bg_base: 0x1A1E25,
-    bg_surface: 0x20252E,
-    bg_panel: 0x242A34,
-    bg_elevated: 0x2D3542,
-    bg_hover: 0x353F4E,
-    bg_selected: 0x294158,
-    bg_sync: 0x223648,
-    bg_token_hl: 0x36495B,
-    bg_row_alt: 0x1D222A,
+    // Cooler Nordic-slate hierarchy clearly distinguished from Carbon Graphite
+    bg_titlebar: 0x111720,
+    bg_base: 0x161D28,
+    bg_surface: 0x1C2533,
+    bg_panel: 0x202A3A,
+    bg_elevated: 0x293649,
+    bg_hover: 0x324156,
+    bg_selected: 0x25445E,
+    bg_sync: 0x1E374D,
+    bg_token_hl: 0x324D64,
+    bg_row_alt: 0x1A222F,
 
-    border: 0x363F4D,
-    border_subtle: 0x2A313D,
-    border_active: 0x7CCAEF,
+    border: 0x344357,
+    border_subtle: 0x273344,
+    border_active: 0x76CCF2,
 
-    text_primary: 0xE2E7EE,
-    text_secondary: 0x9FAAC0,
-    text_muted: 0x6B778D,
+    text_primary: 0xE5ECF4,
+    text_secondary: 0xA6B5CB,
+    text_muted: 0x8293AD,
 
-    accent: 0x7CCAEF,
-    accent_dim: 0x1E394B,
+    accent: 0x76CCF2,
+    accent_dim: 0x1B394F,
     accent_warm: 0xEEDBA8,
 
-    syn_address: 0x7B889E,
-    syn_bytes: 0x606C80,
-    syn_ctrl: 0xE28E96,
-    syn_load_store: 0x7CCAEF,
-    syn_arith: 0xBBA8E4,
-    syn_register: 0xEEDBA8,
-    syn_immediate: 0x9AD8A6,
-    syn_string: 0xAED698,
-    syn_symbol: 0x7CCAEF,
-    syn_comment: 0x788498,
-    syn_keyword: 0xE28E96,
-    syn_type: 0x8ED1BC,
-    syn_operator: 0xAAB5C7,
-    syn_punct: 0x758196,
-    syn_label: 0xEAC884,
+    syn_address: 0x899BB4,
+    syn_bytes: 0x7486A1,
+    syn_ctrl: 0xE5939B,
+    syn_load_store: 0x76CCF2,
+    syn_arith: 0xBFAEE8,
+    syn_register: 0xF0DFB0,
+    syn_immediate: 0x9CDAA8,
+    syn_string: 0xB1D99B,
+    syn_symbol: 0x76CCF2,
+    syn_comment: 0x8596AF,
+    syn_keyword: 0xE5939B,
+    syn_type: 0x90D5C0,
+    syn_operator: 0xB0BCD0,
+    syn_punct: 0x8292A9,
+    syn_label: 0xECCB88,
 
-    status_ok: 0x8ED0A0,
-    status_warn: 0xEAC884,
-    status_err: 0xE2848E,
-    edge_true: 0x80CA94,
-    edge_false: 0xDC7F89,
-    edge_uncond: 0x7CCAEF,
-    edge_indirect: 0xBBA8E4,
+    status_ok: 0x8ED2A2,
+    status_warn: 0xECCB88,
+    status_err: 0xE58791,
+    edge_true: 0x82CC96,
+    edge_false: 0xDF838D,
+    edge_uncond: 0x76CCF2,
+    edge_indirect: 0xBFAEE8,
 
-    nav_func: 0x5A99C2,
-    nav_export: 0x7ECDB8,
-    nav_thunk: 0xA88ECC,
-    nav_string: 0x8CC27E,
-    nav_data: 0xB49F6E,
-    nav_unexplored: 0x2D3542,
-    nav_cursor: 0xF4D57A,
+    nav_func: 0x569CC8,
+    nav_export: 0x7ED1BC,
+    nav_thunk: 0xAC92D0,
+    nav_string: 0x8EC580,
+    nav_data: 0xB8A372,
+    nav_unexplored: 0x293546,
+    nav_cursor: 0xF5D77D,
 };
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
@@ -396,4 +409,220 @@ pub fn c(hex: u32) -> Rgba {
 #[inline]
 pub fn ca(hex: u32, alpha: u8) -> Rgba {
     rgba((hex << 8) | (alpha as u32))
+}
+
+/// Consistent virtual address formatter used across sidebar, nav band, inspector, and drawer.
+///
+/// Formats at least 8 uppercase hex digits (`00401000`), automatically expanding to the exact
+/// width of 64-bit user/kernel addresses (`1400019C0`, `7FF6A1B2C3D4`, `FFFFF80012340000`)
+/// without noisy leading zeros or silent high-bit truncation.
+#[inline]
+pub fn format_va(va: u64, with_prefix: bool) -> String {
+    if with_prefix {
+        format!("0x{va:08X}")
+    } else {
+        format!("{va:08X}")
+    }
+}
+
+/// Computes a safe monospace pixel column width for virtual addresses up to `max_va`
+/// at ~10.0–10.5px Consolas so 64-bit / kernel VAs never clip mid-digit.
+#[inline]
+pub fn va_col_width(max_va: u64, with_prefix: bool) -> f32 {
+    let hex_digits = if max_va == 0 {
+        8
+    } else {
+        let bits = 64 - max_va.leading_zeros();
+        ((bits as usize).div_ceil(4)).max(8)
+    };
+    let chars = hex_digits + if with_prefix { 2 } else { 0 };
+    // Consolas at 10.0px is ~5.6px/char; 6.2px + 8px breathing room handles 125%-175% DPI safely.
+    (chars as f32 * 6.2 + 8.0).ceil()
+}
+
+/// Explicit Unicode ellipsis truncation preventing GPUI 0.2.2 mid-glyph hard clipping.
+pub fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    if max_chars == 1 {
+        return "\u{2026}".to_string();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('\u{2026}');
+    out
+}
+
+/// Middle truncation preserving both prefix and tail (ideal for file paths and mangled symbols).
+#[allow(dead_code)]
+pub fn truncate_middle(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars || max_chars < 5 {
+        return truncate_ellipsis(s, max_chars);
+    }
+    let keep = max_chars - 1;
+    let head = keep / 2;
+    let tail = keep - head;
+    let mut out = String::with_capacity(max_chars + 2);
+    out.extend(&chars[..head]);
+    out.push('\u{2026}');
+    out.extend(&chars[chars.len() - tail..]);
+    out
+}
+
+/// Proper singular/plural label formatter (`"1 entry"` vs `"2 entries"`).
+#[inline]
+pub fn pluralize(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
+/// Architecture-tailored AOB pattern example for search placeholders.
+pub fn arch_aob_example(arch: Option<&Architecture>) -> &'static str {
+    match arch {
+        Some(Architecture::X86_64) => "48 83 EC ??",
+        Some(Architecture::X86) => "55 8B EC ??",
+        Some(Architecture::AArch64) => "FD 7B ?? A9",
+        Some(Architecture::Arm32) => "2D E9 ?? 4?",
+        _ => "48 83 EC ??",
+    }
+}
+
+/// Crisp vector `×` close glyph matching the window caption bar.
+pub fn render_close_x_glyph(size_px: f32, color_hex: u32) -> impl IntoElement {
+    let col = c(color_hex);
+    canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, _state, window, _cx| {
+            let x0: f32 = bounds.origin.x.into();
+            let y0: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let pad = (w * 0.12).max(0.8);
+
+            let mut p1 = PathBuilder::stroke(px(1.2));
+            p1.move_to(point(px(x0 + pad), px(y0 + pad)));
+            p1.line_to(point(px(x0 + w - pad), px(y0 + h - pad)));
+            if let Ok(path) = p1.build() {
+                window.paint_path(path, col);
+            }
+
+            let mut p2 = PathBuilder::stroke(px(1.2));
+            p2.move_to(point(px(x0 + w - pad), px(y0 + pad)));
+            p2.line_to(point(px(x0 + pad), px(y0 + h - pad)));
+            if let Ok(path) = p2.build() {
+                window.paint_path(path, col);
+            }
+        },
+    )
+    .w(px(size_px))
+    .h(px(size_px))
+    .flex_shrink_0()
+}
+
+/// Crisp vector checkmark glyph for menus and checkboxes (never relies on font glyph fallback).
+pub fn render_check_glyph(size_px: f32, color_hex: u32) -> impl IntoElement {
+    let col = c(color_hex);
+    canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, _state, window, _cx| {
+            let x0: f32 = bounds.origin.x.into();
+            let y0: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+
+            let mut path = PathBuilder::stroke(px(1.4));
+            path.move_to(point(px(x0 + w * 0.16), px(y0 + h * 0.54)));
+            path.line_to(point(px(x0 + w * 0.42), px(y0 + h * 0.78)));
+            path.line_to(point(px(x0 + w * 0.85), px(y0 + h * 0.24)));
+            if let Ok(built) = path.build() {
+                window.paint_path(built, col);
+            }
+        },
+    )
+    .w(px(size_px))
+    .h(px(size_px))
+    .flex_shrink_0()
+}
+
+/// Crisp vector pop-out / expand-to-modal glyph (replaces confusing `[X]` text buttons).
+pub fn render_popout_glyph(size_px: f32, color_hex: u32) -> impl IntoElement {
+    let col = c(color_hex);
+    canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, _state, window, _cx| {
+            let x0: f32 = bounds.origin.x.into();
+            let y0: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+
+            // Open square frame (bottom-left)
+            let mut box_p = PathBuilder::stroke(px(1.05));
+            box_p.move_to(point(px(x0 + w * 0.48), px(y0 + h * 0.20)));
+            box_p.line_to(point(px(x0 + w * 0.16), px(y0 + h * 0.20)));
+            box_p.line_to(point(px(x0 + w * 0.16), px(y0 + h * 0.84)));
+            box_p.line_to(point(px(x0 + w * 0.80), px(y0 + h * 0.84)));
+            box_p.line_to(point(px(x0 + w * 0.80), px(y0 + h * 0.52)));
+            if let Ok(built) = box_p.build() {
+                window.paint_path(built, col);
+            }
+
+            // Diagonal arrow to top-right
+            let mut shaft = PathBuilder::stroke(px(1.1));
+            shaft.move_to(point(px(x0 + w * 0.46), px(y0 + h * 0.54)));
+            shaft.line_to(point(px(x0 + w * 0.84), px(y0 + h * 0.16)));
+            if let Ok(built) = shaft.build() {
+                window.paint_path(built, col);
+            }
+
+            let mut head = PathBuilder::stroke(px(1.1));
+            head.move_to(point(px(x0 + w * 0.58), px(y0 + h * 0.16)));
+            head.line_to(point(px(x0 + w * 0.84), px(y0 + h * 0.16)));
+            head.line_to(point(px(x0 + w * 0.84), px(y0 + h * 0.42)));
+            if let Ok(built) = head.build() {
+                window.paint_path(built, col);
+            }
+        },
+    )
+    .w(px(size_px))
+    .h(px(size_px))
+    .flex_shrink_0()
+}
+
+/// Crisp vector chevron glyph pointing down (expanded) or right (collapsed).
+pub fn render_chevron_glyph(expanded: bool, size_px: f32, color_hex: u32) -> impl IntoElement {
+    let col = c(color_hex);
+    canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, _state, window, _cx| {
+            let x0: f32 = bounds.origin.x.into();
+            let y0: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+
+            let mut p = PathBuilder::stroke(px(1.2));
+            if expanded {
+                p.move_to(point(px(x0 + w * 0.20), px(y0 + h * 0.34)));
+                p.line_to(point(px(x0 + w * 0.50), px(y0 + h * 0.66)));
+                p.line_to(point(px(x0 + w * 0.80), px(y0 + h * 0.34)));
+            } else {
+                p.move_to(point(px(x0 + w * 0.34), px(y0 + h * 0.20)));
+                p.line_to(point(px(x0 + w * 0.66), px(y0 + h * 0.50)));
+                p.line_to(point(px(x0 + w * 0.34), px(y0 + h * 0.80)));
+            }
+            if let Ok(built) = p.build() {
+                window.paint_path(built, col);
+            }
+        },
+    )
+    .w(px(size_px))
+    .h(px(size_px))
+    .flex_shrink_0()
 }

@@ -4,7 +4,6 @@ use crate::core::types::{
     ResourceInfo, RichHeaderEntry, SectionInfo, SecurityFlags, SegmentInfo, SymbolInfo, SymbolKind,
 };
 use anyhow::{Context, Result};
-use memmap2::Mmap;
 use object::elf;
 use object::macho;
 use object::pe;
@@ -19,8 +18,7 @@ use object::{
     ObjectSymbol, SectionFlags, SegmentFlags, SymbolKind as ObjSymKind,
 };
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
-use std::fs::File;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -77,17 +75,11 @@ fn map_format(obj: &ObjFile<'_>) -> BinaryFormat {
 }
 
 pub fn load_binary(path: &Path) -> Result<BinaryImage> {
-    let file = File::open(path)
-        .with_context(|| format!("failed to open binary {}", path.display()))?;
-    let meta = file
-        .metadata()
-        .with_context(|| format!("failed to stat binary {}", path.display()))?;
-    if meta.len() == 0 {
+    let raw_bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read binary {}", path.display()))?;
+    if raw_bytes.is_empty() {
         anyhow::bail!("binary {} is empty (0 bytes)", path.display());
     }
-    let mmap = unsafe { Mmap::map(&file) }
-        .with_context(|| format!("failed to mmap binary {}", path.display()))?;
-    let raw_bytes = mmap.to_vec();
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -455,11 +447,16 @@ fn load_binary_from_bytes_inner(
         }
     }
 
+    let mut seen_imports: FxHashSet<(String, Option<String>)> = imports
+        .iter()
+        .map(|i| (i.name.clone(), i.library.clone()))
+        .collect();
     if let Ok(obj_imports) = obj.imports() {
         for imp in obj_imports {
             let name = String::from_utf8_lossy(imp.name()).to_string();
             let lib = String::from_utf8_lossy(imp.library()).to_string();
-            if !name.is_empty() && !imports.iter().any(|i| i.name == name) {
+            let lib_opt = if lib.is_empty() { None } else { Some(lib) };
+            if !name.is_empty() && seen_imports.insert((name.clone(), lib_opt.clone())) {
                 let demangled = demangle_symbol(&name);
                 imports.push(SymbolInfo {
                     name,
@@ -467,7 +464,7 @@ fn load_binary_from_bytes_inner(
                     va: 0,
                     size: 0,
                     kind: SymbolKind::Import,
-                    library: if lib.is_empty() { None } else { Some(lib) },
+                    library: lib_opt,
                     section_index: None,
                     forwarder: None,
                     ordinal: None,
@@ -522,9 +519,9 @@ fn load_binary_from_bytes_inner(
                 &mut resources,
                 &mut version_info,
             );
-            // Add delayed imports to imports list if not already present
+            // Add delayed imports to imports list if not already present (O(1) per entry)
             for di in &delayed_imports {
-                if !imports.iter().any(|i| i.name == di.name && i.library == di.library) {
+                if seen_imports.insert((di.name.clone(), di.library.clone())) {
                     imports.push(di.clone());
                 }
             }
@@ -589,12 +586,18 @@ fn load_binary_from_bytes_inner(
     })
 }
 
-fn rva_to_file_offset(sections: &[SectionInfo], image_base: u64, rva: u32) -> Option<usize> {
+fn rva_to_file_offset(
+    sections: &[SectionInfo],
+    image_base: u64,
+    rva: u32,
+    data_len: usize,
+) -> Option<usize> {
     let va = image_base.checked_add(u64::from(rva))?;
     for s in sections {
         if s.file_size > 0 && va >= s.va && va < s.va.saturating_add(s.file_size) {
             let off = s.file_offset.checked_add(va - s.va)?;
-            return usize::try_from(off).ok();
+            let idx = usize::try_from(off).ok()?;
+            return (idx < data_len).then_some(idx);
         }
     }
     None
@@ -700,8 +703,8 @@ fn enrich_pe_metadata(
     // 2. Export Table (index 0): ordinals & forwarders
     let (exp_rva, exp_sz) = dir(pe::IMAGE_DIRECTORY_ENTRY_EXPORT);
     if exp_rva != 0 && exp_sz >= 40 {
-        if let Some(off) = rva_to_file_offset(sections, image_base, exp_rva) {
-            if off + 40 <= data.len() {
+        if let Some(off) = rva_to_file_offset(sections, image_base, exp_rva, data.len()) {
+            if off.checked_add(40).is_some_and(|e| e <= data.len()) {
                 let ord_base = u32::from_le_bytes([data[off + 16], data[off + 17], data[off + 18], data[off + 19]]);
                 let num_funcs = u32::from_le_bytes([data[off + 20], data[off + 21], data[off + 22], data[off + 23]]) as usize;
                 let num_names = u32::from_le_bytes([data[off + 24], data[off + 25], data[off + 26], data[off + 27]]) as usize;
@@ -710,15 +713,21 @@ fn enrich_pe_metadata(
                 let ords_rva = u32::from_le_bytes([data[off + 36], data[off + 37], data[off + 38], data[off + 39]]);
 
                 if let (Some(foff), Some(noff), Some(ooff)) = (
-                    rva_to_file_offset(sections, image_base, funcs_rva),
-                    rva_to_file_offset(sections, image_base, names_rva),
-                    rva_to_file_offset(sections, image_base, ords_rva),
+                    rva_to_file_offset(sections, image_base, funcs_rva, data.len()),
+                    rva_to_file_offset(sections, image_base, names_rva, data.len()),
+                    rva_to_file_offset(sections, image_base, ords_rva, data.len()),
                 ) {
                     let limit = num_names.min(65536);
                     for i in 0..limit {
-                        let n_pos = noff + i * 4;
-                        let o_pos = ooff + i * 2;
-                        if n_pos + 4 > data.len() || o_pos + 2 > data.len() {
+                        let Some(n_pos) = i.checked_mul(4).and_then(|d| noff.checked_add(d)) else {
+                            break;
+                        };
+                        let Some(o_pos) = i.checked_mul(2).and_then(|d| ooff.checked_add(d)) else {
+                            break;
+                        };
+                        if n_pos.checked_add(4).is_none_or(|e| e > data.len())
+                            || o_pos.checked_add(2).is_none_or(|e| e > data.len())
+                        {
                             break;
                         }
                         let name_rva = u32::from_le_bytes([data[n_pos], data[n_pos + 1], data[n_pos + 2], data[n_pos + 3]]);
@@ -726,21 +735,23 @@ fn enrich_pe_metadata(
                         if ord_idx >= num_funcs {
                             continue;
                         }
-                        let f_pos = foff + ord_idx * 4;
-                        if f_pos + 4 > data.len() {
+                        let Some(f_pos) = ord_idx.checked_mul(4).and_then(|d| foff.checked_add(d)) else {
+                            continue;
+                        };
+                        if f_pos.checked_add(4).is_none_or(|e| e > data.len()) {
                             continue;
                         }
                         let fn_rva = u32::from_le_bytes([data[f_pos], data[f_pos + 1], data[f_pos + 2], data[f_pos + 3]]);
-                        let Some(name_off) = rva_to_file_offset(sections, image_base, name_rva) else {
+                        let Some(name_off) = rva_to_file_offset(sections, image_base, name_rva, data.len()) else {
                             continue;
                         };
                         let Some(exp_name) = read_cstr_at(data, name_off, 256) else {
                             continue;
                         };
-                        let ordinal = ord_base + ord_idx as u32;
+                        let ordinal = ord_base.saturating_add(ord_idx as u32);
                         let is_forwarder = fn_rva >= exp_rva && fn_rva < exp_rva.saturating_add(exp_sz);
                         let forwarder = if is_forwarder {
-                            rva_to_file_offset(sections, image_base, fn_rva)
+                            rva_to_file_offset(sections, image_base, fn_rva, data.len())
                                 .and_then(|fo| read_cstr_at(data, fo, 256))
                         } else {
                             None
@@ -779,28 +790,28 @@ fn enrich_pe_metadata(
     // 3. Import Table (index 1): resolve IAT thunk VAs!
     let (imp_rva, imp_sz) = dir(pe::IMAGE_DIRECTORY_ENTRY_IMPORT);
     if imp_rva != 0 && imp_sz >= 20 {
-        if let Some(mut desc_off) = rva_to_file_offset(sections, image_base, imp_rva) {
+        if let Some(mut desc_off) = rva_to_file_offset(sections, image_base, imp_rva, data.len()) {
             let mut iat_by_name: FxHashMap<(String, String), (u64, Option<u32>)> = FxHashMap::default();
             for _ in 0..4096 {
-                if desc_off + 20 > data.len() {
+                if desc_off.checked_add(20).is_none_or(|e| e > data.len()) {
                     break;
                 }
                 let orig_ft = u32::from_le_bytes([data[desc_off], data[desc_off + 1], data[desc_off + 2], data[desc_off + 3]]);
                 let name_rva = u32::from_le_bytes([data[desc_off + 12], data[desc_off + 13], data[desc_off + 14], data[desc_off + 15]]);
                 let first_thunk = u32::from_le_bytes([data[desc_off + 16], data[desc_off + 17], data[desc_off + 18], data[desc_off + 19]]);
-                desc_off += 20;
+                desc_off = desc_off.saturating_add(20);
                 if orig_ft == 0 && name_rva == 0 && first_thunk == 0 {
                     break;
                 }
-                let dll_name = rva_to_file_offset(sections, image_base, name_rva)
+                let dll_name = rva_to_file_offset(sections, image_base, name_rva, data.len())
                     .and_then(|o| read_cstr_at(data, o, 256))
                     .unwrap_or_default();
                 let ilt_rva = if orig_ft != 0 { orig_ft } else { first_thunk };
-                let Some(mut thunk_off) = rva_to_file_offset(sections, image_base, ilt_rva) else {
+                let Some(mut thunk_off) = rva_to_file_offset(sections, image_base, ilt_rva, data.len()) else {
                     continue;
                 };
                 for idx in 0..16384u64 {
-                    if thunk_off + ptr_sz > data.len() {
+                    if thunk_off.checked_add(ptr_sz).is_none_or(|e| e > data.len()) {
                         break;
                     }
                     let val = if is_64 {
@@ -810,26 +821,33 @@ fn enrich_pe_metadata(
                             data[thunk_off..thunk_off + 4].try_into().unwrap_or([0; 4]),
                         ))
                     };
-                    thunk_off += ptr_sz;
+                    thunk_off = thunk_off.saturating_add(ptr_sz);
                     if val == 0 {
                         break;
                     }
                     let iat_va = image_base
                         .saturating_add(u64::from(first_thunk))
-                        .saturating_add(idx * ptr_sz as u64);
+                        .saturating_add(idx.saturating_mul(ptr_sz as u64));
                     let ord_flag = if is_64 { 1u64 << 63 } else { 1u64 << 31 };
                     if (val & ord_flag) != 0 {
                         let ord = (val & 0xFFFF) as u32;
                         let name = format!("Ordinal_{ord}");
                         iat_by_name.insert((dll_name.clone(), name), (iat_va, Some(ord)));
-                    } else if let Some(hint_off) = rva_to_file_offset(sections, image_base, val as u32) {
-                        if let Some(fn_name) = read_cstr_at(data, hint_off + 2, 256) {
-                            let hint = if hint_off + 2 <= data.len() {
-                                Some(u32::from(u16::from_le_bytes([data[hint_off], data[hint_off + 1]])))
-                            } else {
-                                None
-                            };
-                            iat_by_name.insert((dll_name.clone(), fn_name), (iat_va, hint));
+                    } else if let Some(hint_off) =
+                        rva_to_file_offset(sections, image_base, val as u32, data.len())
+                    {
+                        if let Some(name_off) = hint_off.checked_add(2) {
+                            if let Some(fn_name) = read_cstr_at(data, name_off, 256) {
+                                let hint = if name_off <= data.len() {
+                                    Some(u32::from(u16::from_le_bytes([
+                                        data[hint_off],
+                                        data[hint_off + 1],
+                                    ])))
+                                } else {
+                                    None
+                                };
+                                iat_by_name.insert((dll_name.clone(), fn_name), (iat_va, hint));
+                            }
                         }
                     }
                 }
@@ -849,16 +867,16 @@ fn enrich_pe_metadata(
     // 4. Delay-Load Imports (index 13)
     let (dly_rva, dly_sz) = dir(pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT);
     if dly_rva != 0 && dly_sz >= 32 {
-        if let Some(mut off) = rva_to_file_offset(sections, image_base, dly_rva) {
+        if let Some(mut off) = rva_to_file_offset(sections, image_base, dly_rva, data.len()) {
             for _ in 0..512 {
-                if off + 32 > data.len() {
+                if off.checked_add(32).is_none_or(|e| e > data.len()) {
                     break;
                 }
                 let attrs = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
                 let dll_rva_raw = u32::from_le_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]]);
                 let iat_raw = u32::from_le_bytes([data[off + 12], data[off + 13], data[off + 14], data[off + 15]]);
                 let int_raw = u32::from_le_bytes([data[off + 16], data[off + 17], data[off + 18], data[off + 19]]);
-                off += 32;
+                off = off.saturating_add(32);
                 if dll_rva_raw == 0 || int_raw == 0 {
                     break;
                 }
@@ -870,15 +888,17 @@ fn enrich_pe_metadata(
                         v.saturating_sub(image_base as u32)
                     }
                 };
-                let dll_name = rva_to_file_offset(sections, image_base, to_rva(dll_rva_raw))
+                let dll_name = rva_to_file_offset(sections, image_base, to_rva(dll_rva_raw), data.len())
                     .and_then(|o| read_cstr_at(data, o, 256))
                     .unwrap_or_else(|| "<delay>".into());
                 let iat_rva = to_rva(iat_raw);
-                let Some(mut thunk_off) = rva_to_file_offset(sections, image_base, to_rva(int_raw)) else {
+                let Some(mut thunk_off) =
+                    rva_to_file_offset(sections, image_base, to_rva(int_raw), data.len())
+                else {
                     continue;
                 };
                 for idx in 0..4096u64 {
-                    if thunk_off + ptr_sz > data.len() {
+                    if thunk_off.checked_add(ptr_sz).is_none_or(|e| e > data.len()) {
                         break;
                     }
                     let val = if is_64 {
@@ -888,19 +908,21 @@ fn enrich_pe_metadata(
                             data[thunk_off..thunk_off + 4].try_into().unwrap_or([0; 4]),
                         ))
                     };
-                    thunk_off += ptr_sz;
+                    thunk_off = thunk_off.saturating_add(ptr_sz);
                     if val == 0 {
                         break;
                     }
                     let iat_va = image_base
                         .saturating_add(u64::from(iat_rva))
-                        .saturating_add(idx * ptr_sz as u64);
+                        .saturating_add(idx.saturating_mul(ptr_sz as u64));
                     let ord_flag = if is_64 { 1u64 << 63 } else { 1u64 << 31 };
                     let (fn_name, ordinal) = if (val & ord_flag) != 0 {
                         let o = (val & 0xFFFF) as u32;
                         (format!("Ordinal_{o}"), Some(o))
-                    } else if let Some(hoff) = rva_to_file_offset(sections, image_base, to_rva(val as u32)) {
-                        match read_cstr_at(data, hoff + 2, 256) {
+                    } else if let Some(hoff) =
+                        rva_to_file_offset(sections, image_base, to_rva(val as u32), data.len())
+                    {
+                        match hoff.checked_add(2).and_then(|no| read_cstr_at(data, no, 256)) {
                             Some(n) => (n, None),
                             None => continue,
                         }
@@ -928,10 +950,10 @@ fn enrich_pe_metadata(
     // 5. TLS Callbacks (index 9)
     let (tls_rva, tls_sz) = dir(pe::IMAGE_DIRECTORY_ENTRY_TLS);
     if tls_rva != 0 && tls_sz >= if is_64 { 40 } else { 24 } {
-        if let Some(off) = rva_to_file_offset(sections, image_base, tls_rva) {
-            let cb_va = if is_64 && off + 32 <= data.len() {
+        if let Some(off) = rva_to_file_offset(sections, image_base, tls_rva, data.len()) {
+            let cb_va = if is_64 && off.checked_add(32).is_some_and(|e| e <= data.len()) {
                 u64::from_le_bytes(data[off + 24..off + 32].try_into().unwrap_or([0; 8]))
-            } else if !is_64 && off + 16 <= data.len() {
+            } else if !is_64 && off.checked_add(16).is_some_and(|e| e <= data.len()) {
                 u64::from(u32::from_le_bytes(
                     data[off + 12..off + 16].try_into().unwrap_or([0; 4]),
                 ))
@@ -939,24 +961,28 @@ fn enrich_pe_metadata(
                 0
             };
             if cb_va > image_base {
-                let cb_rva = (cb_va - image_base) as u32;
-                if let Some(mut coff) = rva_to_file_offset(sections, image_base, cb_rva) {
-                    for _ in 0..64 {
-                        if coff + ptr_sz > data.len() {
-                            break;
+                if let Ok(cb_rva) = u32::try_from(cb_va - image_base) {
+                    if let Some(mut coff) = rva_to_file_offset(sections, image_base, cb_rva, data.len())
+                    {
+                        for _ in 0..64 {
+                            if coff.checked_add(ptr_sz).is_none_or(|e| e > data.len()) {
+                                break;
+                            }
+                            let entry = if is_64 {
+                                u64::from_le_bytes(
+                                    data[coff..coff + 8].try_into().unwrap_or([0; 8]),
+                                )
+                            } else {
+                                u64::from(u32::from_le_bytes(
+                                    data[coff..coff + 4].try_into().unwrap_or([0; 4]),
+                                ))
+                            };
+                            coff = coff.saturating_add(ptr_sz);
+                            if entry == 0 {
+                                break;
+                            }
+                            tls_callbacks.push(entry);
                         }
-                        let entry = if is_64 {
-                            u64::from_le_bytes(data[coff..coff + 8].try_into().unwrap_or([0; 8]))
-                        } else {
-                            u64::from(u32::from_le_bytes(
-                                data[coff..coff + 4].try_into().unwrap_or([0; 4]),
-                            ))
-                        };
-                        coff += ptr_sz;
-                        if entry == 0 {
-                            break;
-                        }
-                        tls_callbacks.push(entry);
                     }
                 }
             }
@@ -966,16 +992,19 @@ fn enrich_pe_metadata(
     // 6. Base Relocations (index 5)
     let (rel_rva, rel_sz) = dir(pe::IMAGE_DIRECTORY_ENTRY_BASERELOC);
     if rel_rva != 0 && rel_sz >= 8 {
-        if let Some(base_off) = rva_to_file_offset(sections, image_base, rel_rva) {
-            let end_off = (base_off + rel_sz as usize).min(data.len());
+        if let Some(base_off) = rva_to_file_offset(sections, image_base, rel_rva, data.len()) {
+            let end_off = base_off.saturating_add(rel_sz as usize).min(data.len());
             let mut off = base_off;
-            while off + 8 <= end_off && relocations.len() < 32768 {
+            while off.checked_add(8).is_some_and(|e| e <= end_off) && relocations.len() < 32768 {
                 let page_rva = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
                 let block_sz = u32::from_le_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]]) as usize;
-                if block_sz < 8 || off + block_sz > end_off {
+                let Some(block_end) = off.checked_add(block_sz) else {
+                    break;
+                };
+                if block_sz < 8 || block_end > end_off {
                     break;
                 }
-                for entry in data[off + 8..off + block_sz].chunks_exact(2) {
+                for entry in data[off + 8..block_end].chunks_exact(2) {
                     let word = u16::from_le_bytes([entry[0], entry[1]]);
                     let ty = word >> 12;
                     let delta = word & 0x0FFF;
@@ -990,7 +1019,9 @@ fn enrich_pe_metadata(
                         _ => "REL",
                     };
                     relocations.push(RelocationInfo {
-                        va: image_base + u64::from(page_rva) + u64::from(delta),
+                        va: image_base
+                            .saturating_add(u64::from(page_rva))
+                            .saturating_add(u64::from(delta)),
                         kind: kind.to_string(),
                         symbol: None,
                         addend: 0,
@@ -999,7 +1030,7 @@ fn enrich_pe_metadata(
                         break;
                     }
                 }
-                off += block_sz;
+                off = block_end;
             }
         }
     }
@@ -1007,7 +1038,7 @@ fn enrich_pe_metadata(
     // 7. Resources & Version Info (index 2)
     let (res_rva, res_sz) = dir(pe::IMAGE_DIRECTORY_ENTRY_RESOURCE);
     if res_rva != 0 && res_sz >= 16 {
-        if let Some(root_off) = rva_to_file_offset(sections, image_base, res_rva) {
+        if let Some(root_off) = rva_to_file_offset(sections, image_base, res_rva, data.len()) {
             parse_pe_resources(data, sections, image_base, root_off, resources, version_info);
         }
     }
@@ -1021,16 +1052,21 @@ fn parse_pe_resources(
     resources: &mut Vec<ResourceInfo>,
     version_info: &mut FxHashMap<String, String>,
 ) {
-    if root_off + 16 > data.len() {
+    if root_off.checked_add(16).is_none_or(|e| e > data.len()) {
         return;
     }
     let named_cnt = u16::from_le_bytes([data[root_off + 12], data[root_off + 13]]) as usize;
     let id_cnt = u16::from_le_bytes([data[root_off + 14], data[root_off + 15]]) as usize;
-    let total = (named_cnt + id_cnt).min(256);
+    let total = named_cnt.saturating_add(id_cnt).min(256);
 
     for i in 0..total {
-        let eoff = root_off + 16 + i * 8;
-        if eoff + 8 > data.len() {
+        let Some(eoff) = root_off
+            .checked_add(16)
+            .and_then(|b| i.checked_mul(8).and_then(|d| b.checked_add(d)))
+        else {
+            break;
+        };
+        if eoff.checked_add(8).is_none_or(|e| e > data.len()) {
             break;
         }
         let id_or_name = u32::from_le_bytes([data[eoff], data[eoff + 1], data[eoff + 2], data[eoff + 3]]);
@@ -1051,15 +1087,22 @@ fn parse_pe_resources(
         if (sub & 0x8000_0000) == 0 {
             continue;
         }
-        let lvl2 = root_off + (sub & 0x7FFF_FFFF) as usize;
-        if lvl2 + 16 > data.len() {
+        let Some(lvl2) = root_off.checked_add((sub & 0x7FFF_FFFF) as usize) else {
+            continue;
+        };
+        if lvl2.checked_add(16).is_none_or(|e| e > data.len()) {
             continue;
         }
         let l2_named = u16::from_le_bytes([data[lvl2 + 12], data[lvl2 + 13]]) as usize;
         let l2_id = u16::from_le_bytes([data[lvl2 + 14], data[lvl2 + 15]]) as usize;
-        for j in 0..(l2_named + l2_id).min(64) {
-            let e2 = lvl2 + 16 + j * 8;
-            if e2 + 8 > data.len() {
+        for j in 0..l2_named.saturating_add(l2_id).min(64) {
+            let Some(e2) = lvl2
+                .checked_add(16)
+                .and_then(|b| j.checked_mul(8).and_then(|d| b.checked_add(d)))
+            else {
+                break;
+            };
+            if e2.checked_add(8).is_none_or(|e| e > data.len()) {
                 break;
             }
             let item_id = u32::from_le_bytes([data[e2], data[e2 + 1], data[e2 + 2], data[e2 + 3]]);
@@ -1067,8 +1110,10 @@ fn parse_pe_resources(
             if (sub2 & 0x8000_0000) == 0 {
                 continue;
             }
-            let lvl3 = root_off + (sub2 & 0x7FFF_FFFF) as usize;
-            if lvl3 + 24 > data.len() {
+            let Some(lvl3) = root_off.checked_add((sub2 & 0x7FFF_FFFF) as usize) else {
+                continue;
+            };
+            if lvl3.checked_add(24).is_none_or(|e| e > data.len()) {
                 continue;
             }
             let lang = u32::from_le_bytes([data[lvl3 + 16], data[lvl3 + 17], data[lvl3 + 18], data[lvl3 + 19]]);
@@ -1076,13 +1121,15 @@ fn parse_pe_resources(
             if (leaf_off_rel & 0x8000_0000) != 0 {
                 continue;
             }
-            let leaf = root_off + leaf_off_rel as usize;
-            if leaf + 16 > data.len() {
+            let Some(leaf) = root_off.checked_add(leaf_off_rel as usize) else {
+                continue;
+            };
+            if leaf.checked_add(16).is_none_or(|e| e > data.len()) {
                 continue;
             }
             let data_rva = u32::from_le_bytes([data[leaf], data[leaf + 1], data[leaf + 2], data[leaf + 3]]);
             let data_sz = u32::from_le_bytes([data[leaf + 4], data[leaf + 5], data[leaf + 6], data[leaf + 7]]);
-            let file_off = rva_to_file_offset(sections, image_base, data_rva).unwrap_or(0);
+            let file_off = rva_to_file_offset(sections, image_base, data_rva, data.len()).unwrap_or(0);
             resources.push(ResourceInfo {
                 kind: kind.to_string(),
                 name: format!("#{}", item_id & 0x7FFF_FFFF),
@@ -1090,8 +1137,12 @@ fn parse_pe_resources(
                 size: data_sz,
                 language: lang,
             });
-            if id_or_name == 16 && file_off > 0 && file_off + (data_sz as usize) <= data.len() {
-                extract_version_strings(&data[file_off..file_off + data_sz as usize], version_info);
+            if id_or_name == 16 && file_off > 0 {
+                if let Some(end) = file_off.checked_add(data_sz as usize) {
+                    if end <= data.len() {
+                        extract_version_strings(&data[file_off..end], version_info);
+                    }
+                }
             }
         }
     }
@@ -1280,6 +1331,57 @@ fn extract_elf_dynamic_and_relocs(
                 }
             }
         }
+
+        let mut dynsym_by_idx: FxHashMap<usize, String> = FxHashMap::default();
+        for sym in elf.dynamic_symbols() {
+            if let Ok(name) = sym.name() {
+                dynsym_by_idx.insert(sym.index().0, name.to_string());
+            }
+        }
+        for sec_name in [".rel.dyn", ".rel.plt"] {
+            if let Some(rel_sec) = elf.section_by_name(sec_name) {
+                if let Ok(rdata) = rel_sec.data() {
+                    let esz = std::mem::size_of::<elf::Rel32<Endianness>>();
+                    for chunk in rdata.chunks_exact(esz) {
+                        if relocations.len() >= 32768 {
+                            break;
+                        }
+                        let r: elf::Rel32<Endianness> =
+                            unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const _) };
+                        let sym_idx = r.r_sym(endian) as usize;
+                        let r_type = r.r_type(endian);
+                        relocations.push(RelocationInfo {
+                            va: u64::from(r.r_offset.get(endian)),
+                            kind: format!("R_TYPE_{r_type}"),
+                            symbol: dynsym_by_idx.get(&sym_idx).filter(|s| !s.is_empty()).cloned(),
+                            addend: 0,
+                        });
+                    }
+                }
+            }
+        }
+        for sec_name in [".rela.dyn", ".rela.plt"] {
+            if let Some(rela_sec) = elf.section_by_name(sec_name) {
+                if let Ok(rdata) = rela_sec.data() {
+                    let esz = std::mem::size_of::<elf::Rela32<Endianness>>();
+                    for chunk in rdata.chunks_exact(esz) {
+                        if relocations.len() >= 32768 {
+                            break;
+                        }
+                        let r: elf::Rela32<Endianness> =
+                            unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const _) };
+                        let sym_idx = r.r_sym(endian) as usize;
+                        let r_type = r.r_type(endian);
+                        relocations.push(RelocationInfo {
+                            va: u64::from(r.r_offset.get(endian)),
+                            kind: format!("R_TYPE_{r_type}"),
+                            symbol: dynsym_by_idx.get(&sym_idx).filter(|s| !s.is_empty()).cloned(),
+                            addend: i64::from(r.r_addend.get(endian)),
+                        });
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1397,12 +1499,23 @@ fn extract_pointer_array(
     let Ok(bytes) = sec.data() else {
         return out;
     };
+    let little_endian = obj.is_little_endian();
     let step = if is_64bit { 8 } else { 4 };
     for chunk in bytes.chunks_exact(step) {
         let ptr = if is_64bit {
-            u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]))
+            let arr = chunk.try_into().unwrap_or([0; 8]);
+            if little_endian {
+                u64::from_le_bytes(arr)
+            } else {
+                u64::from_be_bytes(arr)
+            }
         } else {
-            u64::from(u32::from_le_bytes(chunk.try_into().unwrap_or([0; 4])))
+            let arr = chunk.try_into().unwrap_or([0; 4]);
+            u64::from(if little_endian {
+                u32::from_le_bytes(arr)
+            } else {
+                u32::from_be_bytes(arr)
+            })
         };
         if ptr != 0 && ptr != u64::MAX {
             out.push(ptr);

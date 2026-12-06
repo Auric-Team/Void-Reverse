@@ -489,7 +489,7 @@ where
                             Ok(item) => item,
                             Err(payload) => {
                                 let msg = panic_payload_to_string(payload);
-                                let sig = format!("__int64 {unique_cname}()");
+                                let sig = format!("__int64 {unique_cname}(__VOID_VARARGS)");
                                 let body = format!(
                                     "\n//----- ({:016X}) ----------------------------------------------------\n\
                                      // [DECOMPILE-ERROR] 0x{:X} ({}): {}\n\
@@ -692,6 +692,31 @@ pub fn sanitize_c_ident(name: &str) -> String {
             | "double"
             | "auto"
             | "register"
+            | "bool"
+            | "true"
+            | "false"
+            | "nullptr"
+            | "constexpr"
+            | "typeof"
+            | "typeof_unqual"
+            | "alignas"
+            | "alignof"
+            | "static_assert"
+            | "thread_local"
+            | "_Alignas"
+            | "_Alignof"
+            | "_Atomic"
+            | "_BitInt"
+            | "_Bool"
+            | "_Complex"
+            | "_Decimal32"
+            | "_Decimal64"
+            | "_Decimal128"
+            | "_Generic"
+            | "_Imaginary"
+            | "_Noreturn"
+            | "_Static_assert"
+            | "_Thread_local"
     ) {
         return format!("fn_{out}");
     }
@@ -929,22 +954,38 @@ mod tests {
         assert!(stats.bytes_written > 1_000_000);
         let gcc = Path::new(r"C:\mingw64\bin\gcc.exe");
         if gcc.exists() {
-            let status = std::process::Command::new(gcc)
-                .args(["-fsyntax-only", "-w", &out_path.to_string_lossy()])
-                .status()
-                .expect("run gcc");
-            assert!(status.success(), "gcc -fsyntax-only failed on libanogs.so.c");
+            assert_gcc_syntax_ok(gcc, &out_path, "libanogs.so.c");
         }
         let _ = std::fs::remove_file(&out_path);
     }
 
+    fn assert_gcc_syntax_ok(gcc: &Path, c_path: &Path, label: &str) {
+        let output = std::process::Command::new(gcc)
+            .args([
+                "-fsyntax-only",
+                "-w",
+                "-Werror=int-conversion",
+                "-Werror=incompatible-pointer-types",
+                "-Werror=return-type",
+                "-Werror=implicit-function-declaration",
+            ])
+            .arg(c_path)
+            .output()
+            .expect("run gcc");
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let truncated: String = stderr.chars().take(2000).collect();
+            panic!("gcc -fsyntax-only failed on {label}:\n{truncated}");
+        }
+    }
+
     #[test]
     fn test_decompile_and_export_x86_64_pe() {
-        let path = Path::new(r"C:\Users\Abhi\Coding\projects\Void-Reverse\tools\fxc_shim.exe");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/fxc_shim.exe");
         if !path.exists() {
             return;
         }
-        let img = Arc::new(load_binary(path).expect("load fxc_shim.exe"));
+        let img = Arc::new(load_binary(&path).expect("load fxc_shim.exe"));
         let analysis = analyze_binary(img, None).expect("analyze fxc_shim.exe");
         assert!(!analysis.functions.is_empty());
 
@@ -963,16 +1004,11 @@ mod tests {
         assert!(content.contains("// Function declarations"));
         assert!(content.contains("// Data declarations"));
         assert!(content.contains("//----- ("));
+        assert!(content.contains("__VOID_VARARGS"));
+        assert!(!content.contains("#pragma once"));
         let gcc = Path::new(r"C:\mingw64\bin\gcc.exe");
         if gcc.exists() {
-            let status = std::process::Command::new(gcc)
-                .args(["-fsyntax-only", "-w", &out_path.to_string_lossy()])
-                .status()
-                .expect("run gcc");
-            assert!(
-                status.success(),
-                "gcc -fsyntax-only failed on fxc_shim.exe.c"
-            );
+            assert_gcc_syntax_ok(gcc, &out_path, "fxc_shim.exe.c");
         }
         let _ = std::fs::remove_file(&out_path);
     }
@@ -991,11 +1027,7 @@ mod tests {
         assert_eq!(stats.failed_functions, 0);
         let gcc = Path::new(r"C:\mingw64\bin\gcc.exe");
         if gcc.exists() {
-            let status = std::process::Command::new(gcc)
-                .args(["-fsyntax-only", "-w", &out_path.to_string_lossy()])
-                .status()
-                .expect("run gcc");
-            assert!(status.success(), "gcc -fsyntax-only failed on notepad.exe.c");
+            assert_gcc_syntax_ok(gcc, &out_path, "notepad.exe.c");
         }
         let _ = std::fs::remove_file(&out_path);
     }

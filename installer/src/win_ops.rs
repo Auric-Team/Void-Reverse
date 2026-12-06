@@ -1,12 +1,16 @@
 use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
-use crate::bundle::{APP_NAME, APP_VERSION};
+use crate::bundle::{APP_NAME, APP_PUBLISHER, APP_URL, APP_VERSION, next_unique_suffix};
 
 pub const CONTEXT_MENU_EXTS: &[&str] = &[".exe", ".dll", ".so", ".sys", ".elf", ".dylib", ".bin"];
+
+/// Extra headroom required beyond raw payload size for manifest, temp staging, and shortcuts.
+pub const DISK_HEADROOM_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ExistingInstall {
@@ -39,6 +43,15 @@ impl Default for InstallConfig {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
 pub fn default_install_dir() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA")
         && !local.trim().is_empty()
@@ -53,14 +66,95 @@ pub fn default_install_dir() -> PathBuf {
     PathBuf::from(r"C:\Void-Reverse")
 }
 
-pub fn desktop_dir() -> Option<PathBuf> {
+pub fn local_app_data_dir() -> Option<PathBuf> {
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|p| PathBuf::from(p).join("Void-Reverse"))
+}
+
+/// Legacy `%USERPROFILE%\Desktop` fallback path (used by uninstaller to remove old pre-fix `.lnk` files).
+pub fn legacy_desktop_dir() -> Option<PathBuf> {
     std::env::var("USERPROFILE")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(|p| PathBuf::from(p).join("Desktop"))
 }
 
+#[cfg(target_os = "windows")]
+fn known_folder_path(folder_id: &Guid) -> Option<PathBuf> {
+    #[link(name = "shell32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            dw_flags: u32,
+            h_token: *mut c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(folder_id, 0, std::ptr::null_mut(), &mut raw) };
+    if hr < 0 || raw.is_null() {
+        return None;
+    }
+    let result = unsafe {
+        let mut len = 0usize;
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(raw, len);
+        let s = String::from_utf16_lossy(slice);
+        CoTaskMemFree(raw as *mut c_void);
+        s
+    };
+    let trimmed = result.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+/// Resolves the active Windows Desktop folder (handles OneDrive / redirected desktops via
+/// `SHGetKnownFolderPath(FOLDERID_Desktop)`).
+pub fn desktop_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        // FOLDERID_Desktop = {B4BFCC3A-DB2C-424C-B029-7FE99A87C641}
+        const FOLDERID_DESKTOP: Guid = Guid {
+            data1: 0xB4BF_CC3A,
+            data2: 0xDB2C,
+            data3: 0x424C,
+            data4: [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41],
+        };
+        if let Some(p) = known_folder_path(&FOLDERID_DESKTOP) {
+            return Some(p);
+        }
+    }
+    legacy_desktop_dir()
+}
+
+/// Resolves the user's Start Menu Programs subfolder for Void-Reverse via
+/// `SHGetKnownFolderPath(FOLDERID_Programs)`.
 pub fn start_menu_folder() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        // FOLDERID_Programs = {A77F5D77-2E2B-44C3-A6A2-ABA601054A51}
+        const FOLDERID_PROGRAMS: Guid = Guid {
+            data1: 0xA77F_5D77,
+            data2: 0x2E2B,
+            data3: 0x44C3,
+            data4: [0xA6, 0xA2, 0xAB, 0xA6, 0x01, 0x05, 0x4A, 0x51],
+        };
+        if let Some(p) = known_folder_path(&FOLDERID_PROGRAMS) {
+            return Some(p.join("Void-Reverse"));
+        }
+    }
     std::env::var("APPDATA")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -86,13 +180,13 @@ pub fn normalize_dir_key(p: &str) -> String {
 }
 
 /// Checks if a target directory (or its nearest existing ancestor) is writable without elevation.
+/// Uses a unique PID + nanosecond + atomic counter suffix so stale probe files cannot false-trigger.
 pub fn probe_dir_writable(target: &Path) -> Result<(), String> {
     let s = target.to_string_lossy();
     let trimmed = s.trim();
     if trimmed.is_empty() {
-        return Err("Install directory cannot be empty".to_string());
+        return Err("Install directory cannot be empty.".to_string());
     }
-    // Find nearest existing ancestor
     let mut probe = target.to_path_buf();
     while !probe.exists() {
         if let Some(parent) = probe.parent() {
@@ -101,28 +195,90 @@ pub fn probe_dir_writable(target: &Path) -> Result<(), String> {
             }
             probe = parent.to_path_buf();
         } else {
-            return Err("Invalid installation path".to_string());
+            return Err("Invalid installation path.".to_string());
         }
     }
     if !probe.is_dir() {
         return Err(format!("Path is a file, not a directory: {}", probe.display()));
     }
-    let test_file = probe.join(format!(".vrev_write_probe_{}", std::process::id()));
+    let test_file = probe.join(format!(".vrev_write_probe_{}", next_unique_suffix()));
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&test_file)
     {
-        Ok(_) => {
+        Ok(f) => {
+            drop(f);
             let _ = fs::remove_file(&test_file);
             Ok(())
         }
         Err(e) => Err(format!(
-            "No write permission in {} ({}) — choose a user folder or run Setup as Administrator",
+            "No write permission in {} — choose a user folder or run Setup as Administrator ({}).",
             probe.display(),
             e.kind()
         )),
     }
+}
+
+/// Checks whether `void-reverse.exe` inside `install_dir` is unlocked and safe to replace/remove.
+#[cfg(target_os = "windows")]
+pub fn probe_binary_unlocked(install_dir: &Path) -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let exe = install_dir.join("void-reverse.exe");
+    if !exe.exists() {
+        return Ok(());
+    }
+    match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&exe)
+    {
+        Ok(f) => {
+            drop(f);
+            Ok(())
+        }
+        Err(e) => {
+            let code = e.raw_os_error().unwrap_or(0);
+            if code == 32 || code == 33 {
+                // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+                Err(format!(
+                    "Void-Reverse is currently running ({}). Close it and try again.",
+                    exe.display()
+                ))
+            } else if code == 5 {
+                // ERROR_ACCESS_DENIED (may also occur when mapped image is running or read-only/UAC)
+                Err(format!(
+                    "Cannot modify {} (access denied — close any running instance or run as Administrator).",
+                    exe.display()
+                ))
+            } else {
+                Err(format!("Cannot access {}: {e}", exe.display()))
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn probe_binary_unlocked(_install_dir: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// Formats a Unix timestamp (UTC) as `YYYYMMDD` for the Windows Uninstall `InstallDate` value.
+pub fn format_yyyymmdd_from_unix(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}{month:02}{day:02}")
 }
 
 #[cfg(target_os = "windows")]
@@ -268,7 +424,7 @@ pub fn apply_window_icon_from_resource() {
 pub fn apply_window_icon_from_resource() {}
 
 // ============================================================================
-// Windows Registry helpers (100% raw-dylib advapi32.dll)
+// Windows Registry helpers (100% raw-dylib advapi32)
 // ============================================================================
 
 #[cfg(target_os = "windows")]
@@ -359,7 +515,10 @@ mod reg {
             RegCloseKey(hkey);
         }
         if rc2 != 0 {
-            bail!("RegSetValueExW({subkey}\\{:?}) failed with Win32 code {rc2}", name);
+            bail!(
+                "RegSetValueExW({subkey}\\{:?}) failed with Win32 code {rc2}",
+                name
+            );
         }
         Ok(())
     }
@@ -459,16 +618,24 @@ mod reg {
 
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Void-Reverse";
 
+/// Returns the previously registered Void-Reverse installation only when
+/// `<InstallLocation>\void-reverse.exe` actually exists on disk.
 #[cfg(target_os = "windows")]
 pub fn detect_existing_install() -> Option<ExistingInstall> {
     let dir = reg::query_sz(UNINSTALL_KEY, Some("InstallLocation"))?;
-    if dir.trim().is_empty() {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let exe_path = Path::new(trimmed).join("void-reverse.exe");
+    if !exe_path.is_file() {
         return None;
     }
     let ver = reg::query_sz(UNINSTALL_KEY, Some("DisplayVersion"))
+        .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "unknown".to_string());
     Some(ExistingInstall {
-        install_dir: dir,
+        install_dir: trimmed.to_string(),
         version: ver,
     })
 }
@@ -486,10 +653,17 @@ pub fn register_uninstall_entry(install_dir: &Path, total_bytes: u64) -> Result<
     let exe_s = exe.to_string_lossy();
     let uninst_s = uninst.to_string_lossy();
     let kb = (total_bytes / 1024).max(1) as u32;
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let install_date = format_yyyymmdd_from_unix(unix_secs);
 
     reg::set_sz(UNINSTALL_KEY, Some("DisplayName"), APP_NAME, false)?;
     reg::set_sz(UNINSTALL_KEY, Some("DisplayVersion"), APP_VERSION, false)?;
-    reg::set_sz(UNINSTALL_KEY, Some("Publisher"), "Void-Reverse", false)?;
+    reg::set_sz(UNINSTALL_KEY, Some("Publisher"), APP_PUBLISHER, false)?;
+    reg::set_sz(UNINSTALL_KEY, Some("URLInfoAbout"), APP_URL, false)?;
+    reg::set_sz(UNINSTALL_KEY, Some("InstallDate"), &install_date, false)?;
     reg::set_sz(UNINSTALL_KEY, Some("InstallLocation"), &dir_s, false)?;
     reg::set_sz(UNINSTALL_KEY, Some("DisplayIcon"), &format!("{exe_s},0"), false)?;
     reg::set_sz(
@@ -695,7 +869,12 @@ pub fn notify_shell_and_env() {
             1500,
             &mut res,
         );
-        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, std::ptr::null(), std::ptr::null());
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED,
+            SHCNF_IDLIST,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
     }
 }
 
@@ -717,15 +896,6 @@ pub fn create_shortcut(
 ) -> Result<()> {
     if let Some(parent) = lnk_path.parent() {
         fs::create_dir_all(parent)?;
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Guid {
-        data1: u32,
-        data2: u16,
-        data3: u16,
-        data4: [u8; 8],
     }
 
     const CLSID_SHELL_LINK: Guid = Guid {
@@ -772,7 +942,7 @@ pub fn create_shortcut(
 
     unsafe {
         let hr_init = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
-        let did_init = hr_init >= 0; // S_OK or S_FALSE
+        let did_init = hr_init >= 0;
 
         let mut shell_link: *mut c_void = std::ptr::null_mut();
         let hr = CoCreateInstance(
@@ -786,7 +956,10 @@ pub fn create_shortcut(
             if did_init {
                 CoUninitialize();
             }
-            bail!("CoCreateInstance(IShellLinkW) failed with HRESULT 0x{:08X}", hr as u32);
+            bail!(
+                "CoCreateInstance(IShellLinkW) failed with HRESULT 0x{:08X}",
+                hr as u32
+            );
         }
 
         let vtbl = *(shell_link as *const *const *const c_void);
@@ -805,21 +978,40 @@ pub fn create_shortcut(
         let w_desc = to_wide(description);
         let w_lnk = to_wide(&lnk_path.to_string_lossy());
 
-        let _ = set_path(shell_link, w_target.as_ptr());
-        if !args.is_empty() {
-            let _ = set_args(shell_link, w_args.as_ptr());
+        let cleanup_sl = |sl: *mut c_void| {
+            release_sl(sl);
+            if did_init {
+                CoUninitialize();
+            }
+        };
+
+        let check_hr = |label: &str, code: i32| -> Result<()> {
+            if code < 0 {
+                bail!("IShellLinkW::{label} failed with HRESULT 0x{:08X}", code as u32);
+            }
+            Ok(())
+        };
+
+        let setters_res = (|| -> Result<()> {
+            check_hr("SetPath", set_path(shell_link, w_target.as_ptr()))?;
+            if !args.is_empty() {
+                check_hr("SetArguments", set_args(shell_link, w_args.as_ptr()))?;
+            }
+            check_hr("SetWorkingDirectory", set_wdir(shell_link, w_wdir.as_ptr()))?;
+            check_hr("SetIconLocation", set_icon(shell_link, w_icon.as_ptr(), 0))?;
+            check_hr("SetDescription", set_desc(shell_link, w_desc.as_ptr()))?;
+            Ok(())
+        })();
+
+        if let Err(err) = setters_res {
+            cleanup_sl(shell_link);
+            return Err(err);
         }
-        let _ = set_wdir(shell_link, w_wdir.as_ptr());
-        let _ = set_icon(shell_link, w_icon.as_ptr(), 0);
-        let _ = set_desc(shell_link, w_desc.as_ptr());
 
         let mut persist_file: *mut c_void = std::ptr::null_mut();
         let hr_qi = qi(shell_link, &IID_IPERSIST_FILE, &mut persist_file);
         if hr_qi < 0 || persist_file.is_null() {
-            release_sl(shell_link);
-            if did_init {
-                CoUninitialize();
-            }
+            cleanup_sl(shell_link);
             bail!(
                 "QueryInterface(IPersistFile) failed with HRESULT 0x{:08X}",
                 hr_qi as u32
@@ -832,10 +1024,7 @@ pub fn create_shortcut(
 
         let hr_save = save_pf(persist_file, w_lnk.as_ptr(), 1);
         release_pf(persist_file);
-        release_sl(shell_link);
-        if did_init {
-            CoUninitialize();
-        }
+        cleanup_sl(shell_link);
 
         if hr_save < 0 {
             bail!(
@@ -861,21 +1050,21 @@ pub fn create_shortcut(
     Ok(())
 }
 
-/// Schedules a detached silent cleanup removing the running `uninstall.exe` and its parent directory if empty.
+/// Schedules a detached silent cleanup removing the running `uninstall.exe` and its parent
+/// directory if empty. Passes paths strictly via environment variables (`VREV_EXE`, `VREV_DIR`)
+/// to avoid `cmd.exe` metacharacter injection/breakage (`&`, `%`, `^`, `!`, parentheses).
 #[cfg(target_os = "windows")]
 pub fn schedule_self_delete(self_exe: &Path, install_dir: &Path) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
 
-    let exe_s = self_exe.to_string_lossy().replace('"', "");
-    let dir_s = install_dir.to_string_lossy().replace('"', "");
-    let raw = format!(
-        "/C \"ping 127.0.0.1 -n 2 >NUL & del /F /Q \"{exe_s}\" >NUL 2>&1 & ping 127.0.0.1 -n 2 >NUL & del /F /Q \"{exe_s}\" >NUL 2>&1 & rmdir \"{dir_s}\" >NUL 2>&1\""
-    );
+    let script = r#"/C "for /L %i in (1,1,12) do (ping 127.0.0.1 -n 2 >NUL & del /F /Q "%VREV_EXE%" >NUL 2>&1 & if not exist "%VREV_EXE%" (rmdir "%VREV_DIR%" >NUL 2>&1 & exit /b 0))""#;
     let _ = std::process::Command::new("cmd.exe")
         .current_dir(std::env::temp_dir())
-        .raw_arg(raw)
+        .env("VREV_EXE", self_exe)
+        .env("VREV_DIR", install_dir)
+        .raw_arg(script)
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn();
 }
@@ -890,4 +1079,75 @@ pub fn launch_installed_app(install_dir: &Path) -> Result<()> {
         .spawn()
         .with_context(|| format!("failed to launch {}", exe.display()))?;
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub fn open_folder_in_explorer(dir: &Path) -> Result<()> {
+    std::process::Command::new("explorer.exe")
+        .arg(dir)
+        .spawn()
+        .with_context(|| format!("failed to open {}", dir.display()))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn open_folder_in_explorer(_dir: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yyyymmdd_date_formatting_is_exact() {
+        assert_eq!(format_yyyymmdd_from_unix(0), "19700101");
+        assert_eq!(format_yyyymmdd_from_unix(1_709_164_800), "20240229");
+        assert_eq!(format_yyyymmdd_from_unix(1_796_515_200), "20261206");
+    }
+
+    #[test]
+    fn known_folder_desktop_and_start_menu_resolve() {
+        let d = desktop_dir().expect("desktop_dir should resolve");
+        assert!(!d.as_os_str().is_empty());
+        let sm = start_menu_folder().expect("start_menu_folder should resolve");
+        assert!(sm.ends_with("Void-Reverse"));
+    }
+
+    #[test]
+    fn write_probe_cleans_up_and_handles_missing_leaf() {
+        let base = std::env::temp_dir().join(format!("vrev_probe_{}", next_unique_suffix()));
+        fs::create_dir_all(&base).unwrap();
+        let nested = base.join("nested").join("Void-Reverse");
+        assert!(probe_dir_writable(&nested).is_ok());
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn probe_binary_unlocked_detects_exclusive_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("vrev_lock_{}", next_unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(probe_binary_unlocked(&dir).is_ok());
+
+        let exe = dir.join("void-reverse.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        assert!(probe_binary_unlocked(&dir).is_ok());
+
+        let guard = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&exe)
+            .unwrap();
+        let err = probe_binary_unlocked(&dir).unwrap_err();
+        assert!(err.contains("running"), "unexpected error: {err}");
+        drop(guard);
+
+        assert!(probe_binary_unlocked(&dir).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

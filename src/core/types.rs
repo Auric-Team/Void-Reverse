@@ -476,9 +476,21 @@ impl BinaryImage {
 
     pub fn read_ptr(&self, va: u64) -> Option<u64> {
         if self.is_64bit {
-            self.read_u64_le(va)
+            let b = self.read_bytes(va, 8)?;
+            let arr = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+            Some(if self.little_endian {
+                u64::from_le_bytes(arr)
+            } else {
+                u64::from_be_bytes(arr)
+            })
         } else {
-            self.read_u32_le(va).map(u64::from)
+            let b = self.read_bytes(va, 4)?;
+            let arr = [b[0], b[1], b[2], b[3]];
+            Some(u64::from(if self.little_endian {
+                u32::from_le_bytes(arr)
+            } else {
+                u32::from_be_bytes(arr)
+            }))
         }
     }
 
@@ -508,9 +520,11 @@ impl BinaryImage {
 
     pub fn section_at_offset(&self, offset: usize) -> Option<&SectionInfo> {
         let off = offset as u64;
-        self.sections
-            .iter()
-            .find(|s| s.file_size > 0 && off >= s.file_offset && off < s.file_offset + s.file_size)
+        self.sections.iter().find(|s| {
+            s.file_size > 0
+                && off >= s.file_offset
+                && off < s.file_offset.saturating_add(s.file_size)
+        })
     }
 
     pub fn image_va_range(&self) -> (u64, u64) {

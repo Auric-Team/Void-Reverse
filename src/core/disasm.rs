@@ -178,7 +178,16 @@ fn a64_mem_size_bytes(op: A64Op, operands_text: &str) -> u8 {
 fn parse_signed_hex_or_dec(tok: &str) -> Option<i64> {
     let t = tok.trim().trim_start_matches('#').trim();
     if let Some(neg) = t.strip_prefix('-') {
-        return parse_signed_hex_or_dec(neg).map(|v| -v);
+        let nt = neg.trim();
+        let mag = if let Some(hex) = nt.strip_prefix("0x").or_else(|| nt.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16).ok()?
+        } else {
+            nt.parse::<u64>().ok()?
+        };
+        if mag == (i64::MAX as u64) + 1 {
+            return Some(i64::MIN);
+        }
+        return i64::try_from(mag).ok()?.checked_neg();
     }
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         i64::from_str_radix(hex, 16).ok()
@@ -257,10 +266,15 @@ fn extract_a64_mem_operand(insn: &A64Insn, operands_text: &str) -> Option<Box<Me
                 }));
             }
             A64Operand::RegRegOffset(base, idx, _, _, shift) => {
+                let scale = if (shift as u32) < 63 {
+                    1i64 << shift
+                } else {
+                    1
+                };
                 return Some(Box::new(MemOperand {
                     base: Some(a64_reg_name(base, true, true)),
                     index: Some(a64_reg_name(idx, true, false)),
-                    scale: 1i64 << shift,
+                    scale,
                     disp: 0,
                     size_bytes: sz,
                 }));
@@ -331,7 +345,7 @@ fn analyze_a64_regs_and_delta(
     // Stack delta estimation for SP adjustments & pre/post-indexed sp loads/stores
     if mnemonic == "sub" && operands.starts_with("sp, sp,") {
         if let Some(imm) = immediate {
-            stack_delta = -(imm as i32);
+            stack_delta = (imm as i32).saturating_neg();
         }
     } else if mnemonic == "add" && operands.starts_with("sp, sp,") {
         if let Some(imm) = immediate {
@@ -743,7 +757,7 @@ fn x86_stack_delta(insn: &X86Insn, ptr_sz: i32) -> i32 {
                 && matches!(insn.op0_register(), Register::RSP | Register::ESP)
             {
                 if let Some(imm) = x86_immediate(insn) {
-                    return -(imm as i32);
+                    return (imm as i32).saturating_neg();
                 }
             }
             0
@@ -866,12 +880,18 @@ fn disasm_x86(
                 })
             });
 
-        // RIP-relative OR x86 absolute direct memory reference `[0x408010]`
+        // RIP-relative OR absolute direct memory reference (including high-bit 64-bit kernel VAs)
         let mem_ref = if insn.is_ip_rel_memory_operand() {
             Some(insn.ip_rel_memory_address())
         } else if let Some(ref m) = mem_operand {
-            if m.base.is_none() && m.index.is_none() && m.disp > 0x1000 {
-                Some(m.disp as u64)
+            let udisp = m.disp as u64;
+            let valid_abs = if bitness == 64 {
+                udisp > 0x1000 && udisp < u64::MAX - 0xFFF
+            } else {
+                udisp > 0x1000 && udisp < 0xFFFF_F000
+            };
+            if m.base.is_none() && m.index.is_none() && valid_abs {
+                Some(udisp)
             } else {
                 None
             }
@@ -1111,7 +1131,33 @@ fn disasm_arm32(
                 } else {
                     4
                 };
-                let raw = bytes[off..off + insn_len].to_vec();
+                let Some(raw_slice) = bytes.get(off..off.saturating_add(insn_len)) else {
+                    let rem = bytes.len().saturating_sub(off);
+                    let raw = bytes.get(off..).unwrap_or(&[]).to_vec();
+                    out.push(Instruction {
+                        va,
+                        bytes: raw.clone(),
+                        mnemonic: if rem >= 2 { ".short".to_string() } else { "db".to_string() },
+                        operands: if rem >= 2 {
+                            format!("0x{:04x}", u16::from_le_bytes([raw[0], raw[1]]))
+                        } else {
+                            format!("0x{:02x}", raw.first().copied().unwrap_or(0))
+                        },
+                        kind: InsnKind::Invalid,
+                        branch_target: None,
+                        mem_ref: None,
+                        mem_operand: None,
+                        comment: None,
+                        stack_delta: 0,
+                        regs_read: Vec::new(),
+                        regs_written: Vec::new(),
+                        immediate: None,
+                        is_indirect: false,
+                        resolved_target_name: None,
+                    });
+                    break;
+                };
+                let raw = raw_slice.to_vec();
                 let text = format!("{insn}");
                 let (mnemonic, raw_operands) = match text.split_once(' ') {
                     Some((m, rest)) => (m.to_string(), rest.trim().to_string()),
@@ -1126,7 +1172,7 @@ fn disasm_arm32(
                     && !raw_operands.starts_with('$')
                     && kind != InsnKind::Return;
 
-                // Decode ARM32 32-bit B / BL / BLX / LDR-PC literal targets directly from machine word
+                // Decode ARM32 & Thumb-1/Thumb-2 B / B<cond> / BL / BLX / CBZ / CBNZ / LDR-PC literal targets
                 if !is_thumb && insn_len == 4 {
                     let word = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
                     let cond = (word >> 28) & 0xF;
@@ -1158,16 +1204,81 @@ fn disasm_arm32(
                         };
                         mem_ref = Some(target);
                     }
+                } else if is_thumb && insn_len == 2 {
+                    let hw = u16::from_le_bytes([raw[0], raw[1]]);
+                    if (hw & 0xF800) == 0x4800 {
+                        // Thumb-1 LDR Rt, [pc, #imm8*4]
+                        let imm = u64::from(hw & 0x00FF) << 2;
+                        let pc_aligned = va.wrapping_add(4) & !3u64;
+                        mem_ref = Some(pc_aligned.wrapping_add(imm));
+                    } else if (hw & 0xF500) == 0xB100 {
+                        // Thumb CBZ / CBNZ Rn, label
+                        let i_bit = u64::from((hw >> 9) & 1);
+                        let imm5 = u64::from((hw >> 3) & 0x1F);
+                        let delta = (i_bit << 6) | (imm5 << 1);
+                        branch_target = Some(va.wrapping_add(4).wrapping_add(delta));
+                    } else if (hw & 0xF000) == 0xD000 && ((hw >> 8) & 0xF) < 0xE {
+                        // Thumb-1 B<cond> label
+                        let imm8 = i64::from((hw & 0x00FF) as i8);
+                        branch_target = Some(va.wrapping_add(4).wrapping_add_signed(imm8 << 1));
+                    } else if (hw & 0xF800) == 0xE000 {
+                        // Thumb-1 B label (T2)
+                        let imm11 = (((hw & 0x07FF) as i32) << 21) >> 20;
+                        branch_target = Some(va.wrapping_add(4).wrapping_add_signed(i64::from(imm11)));
+                    }
+                } else if is_thumb && insn_len == 4 {
+                    let hw1 = u16::from_le_bytes([raw[0], raw[1]]);
+                    let hw2 = u16::from_le_bytes([raw[2], raw[3]]);
+                    if (hw1 & 0xF800) == 0xF000 && (hw2 & 0x8000) != 0 {
+                        let s = u32::from((hw1 >> 10) & 1);
+                        let j1 = u32::from((hw2 >> 13) & 1);
+                        let j2 = u32::from((hw2 >> 11) & 1);
+                        let op2 = hw2 & 0xD000;
+                        if op2 == 0x9000 || op2 == 0xD000 {
+                            // Thumb-2 B.W (T4) / BL (T1)
+                            let i1 = (!(j1 ^ s)) & 1;
+                            let i2 = (!(j2 ^ s)) & 1;
+                            let imm10 = u32::from(hw1 & 0x03FF);
+                            let imm11 = u32::from(hw2 & 0x07FF);
+                            let raw25 = (s << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1);
+                            let signed = ((raw25 << 7) as i32) >> 7;
+                            branch_target = Some(va.wrapping_add(4).wrapping_add_signed(i64::from(signed)));
+                        } else if (hw2 & 0xD001) == 0xC000 {
+                            // Thumb-2 BLX imm (T2)
+                            let i1 = (!(j1 ^ s)) & 1;
+                            let i2 = (!(j2 ^ s)) & 1;
+                            let imm10h = u32::from(hw1 & 0x03FF);
+                            let imm10l = u32::from((hw2 >> 1) & 0x03FF);
+                            let raw25 = (s << 24) | (i1 << 23) | (i2 << 22) | (imm10h << 12) | (imm10l << 2);
+                            let signed = ((raw25 << 7) as i32) >> 7;
+                            let pc_aligned = va.wrapping_add(4) & !3u64;
+                            branch_target = Some(pc_aligned.wrapping_add_signed(i64::from(signed)));
+                        } else if op2 == 0x8000 && ((hw1 >> 6) & 0xE) != 0xE {
+                            // Thumb-2 B<cond>.W (T3)
+                            let imm6 = u32::from(hw1 & 0x003F);
+                            let imm11 = u32::from(hw2 & 0x07FF);
+                            let raw21 = (s << 20) | (j2 << 19) | (j1 << 18) | (imm6 << 12) | (imm11 << 1);
+                            let signed = ((raw21 << 11) as i32) >> 11;
+                            branch_target = Some(va.wrapping_add(4).wrapping_add_signed(i64::from(signed)));
+                        }
+                    } else if (hw1 & 0xFF7F) == 0xF85F
+                        || (hw1 & 0xFE7F) == 0xF81F
+                        || (hw1 & 0xFE7F) == 0xF83F
+                    {
+                        // Thumb-2 LDR/LDRB/LDRSB/LDRH/LDRSH literal [pc, #±imm12]
+                        let add = ((hw1 >> 7) & 1) != 0;
+                        let imm12 = u64::from(hw2 & 0x0FFF);
+                        let pc_aligned = va.wrapping_add(4) & !3u64;
+                        mem_ref = Some(if add {
+                            pc_aligned.wrapping_add(imm12)
+                        } else {
+                            pc_aligned.wrapping_sub(imm12)
+                        });
+                    }
                 }
 
                 let mem_operand = if raw_operands.contains('[') {
-                    let sz = if mnemonic.contains('b') {
-                        1
-                    } else if mnemonic.contains('h') {
-                        2
-                    } else {
-                        4
-                    };
+                    let sz = arm32_mem_size_bytes(&mnemonic);
                     parse_bracket_mem_operand(&raw_operands, sz).map(Box::new)
                 } else {
                     None
@@ -1194,18 +1305,18 @@ fn disasm_arm32(
                     raw_operands
                 };
 
-                let stack_delta = if mnemonic == "push" {
-                    let count = operands.split(',').count() as i32;
-                    -(count * 4)
-                } else if mnemonic == "pop" {
-                    let count = operands.split(',').count() as i32;
-                    count * 4
+                let stack_delta = if mnemonic == "push" || mnemonic == "push.w" {
+                    let count = count_arm_reg_list(&operands);
+                    count.saturating_mul(-4)
+                } else if mnemonic == "pop" || mnemonic == "pop.w" {
+                    let count = count_arm_reg_list(&operands);
+                    count.saturating_mul(4)
                 } else if mnemonic == "sub" && operands.starts_with("sp, sp,") {
                     operands
                         .split(',')
                         .nth(2)
                         .and_then(parse_signed_hex_or_dec)
-                        .map(|v| -(v as i32))
+                        .map(|v| (v as i32).saturating_neg())
                         .unwrap_or(0)
                 } else if mnemonic == "add" && operands.starts_with("sp, sp,") {
                     operands
@@ -1284,4 +1395,105 @@ fn disasm_arm32(
     }
 
     out
+}
+
+fn arm32_mem_size_bytes(mnemonic: &str) -> u8 {
+    let base = mnemonic
+        .trim_end_matches(".w")
+        .trim_end_matches(".n");
+    if base.starts_with("ldm")
+        || base.starts_with("stm")
+        || base.starts_with("push")
+        || base.starts_with("pop")
+    {
+        return 4;
+    }
+    let Some(rest) = base.strip_prefix("ldr").or_else(|| base.strip_prefix("str")) else {
+        return 4;
+    };
+    let rest = rest.strip_prefix("ex").unwrap_or(rest);
+    const CONDS: &[&str] = &[
+        "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt",
+        "le", "al",
+    ];
+    let classify = |s: &str| -> Option<u8> {
+        match s {
+            "b" | "bt" | "sb" | "sbt" => Some(1),
+            "h" | "ht" | "sh" | "sht" => Some(2),
+            "d" => Some(8),
+            "" | "t" => Some(4),
+            _ => None,
+        }
+    };
+    if let Some(sz) = classify(rest) {
+        return sz;
+    }
+    // UAL form: size suffix precedes condition code (e.g. `ldrbeq`, `ldrhhi`, `ldrsheq`, `ldrhi`)
+    for cond in CONDS {
+        if let Some(prefix) = rest.strip_suffix(cond) {
+            if let Some(sz) = classify(prefix) {
+                return sz;
+            }
+        }
+    }
+    // Pre-UAL form: condition code precedes size suffix (e.g. `ldreqb`, `ldrneb`, `strgth`)
+    for cond in CONDS {
+        if let Some(suffix) = rest.strip_prefix(cond) {
+            if let Some(sz) = classify(suffix) {
+                return sz;
+            }
+        }
+    }
+    4
+}
+
+fn parse_arm_reg_num(tok: &str) -> Option<u32> {
+    let t = tok.trim();
+    match t {
+        "sb" => Some(9),
+        "sl" => Some(10),
+        "fp" => Some(11),
+        "ip" => Some(12),
+        "sp" => Some(13),
+        "lr" => Some(14),
+        "pc" => Some(15),
+        _ => {
+            if let Some(num) = t.strip_prefix('r') {
+                let n = num.parse::<u32>().ok()?;
+                (n <= 15).then_some(n)
+            } else if let Some(num) = t.strip_prefix('a') {
+                let n = num.parse::<u32>().ok()?;
+                (1..=4).contains(&n).then_some(n - 1)
+            } else if let Some(num) = t.strip_prefix('v') {
+                let n = num.parse::<u32>().ok()?;
+                (1..=8).contains(&n).then_some(n + 3)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn count_arm_reg_list(operands: &str) -> i32 {
+    let inner = match (operands.find('{'), operands.rfind('}')) {
+        (Some(lb), Some(rb)) if rb > lb => &operands[lb + 1..rb],
+        _ => operands,
+    };
+    let mut count = 0i32;
+    for part in inner.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some((lo_s, hi_s)) = tok.split_once('-') {
+            if let (Some(lo), Some(hi)) = (parse_arm_reg_num(lo_s), parse_arm_reg_num(hi_s)) {
+                if hi >= lo {
+                    count = count.saturating_add((hi - lo + 1) as i32);
+                    continue;
+                }
+            }
+        }
+        count = count.saturating_add(1);
+    }
+    count
 }

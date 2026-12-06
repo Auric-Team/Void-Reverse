@@ -1,12 +1,13 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::bundle::{
     APP_NAME, APP_VERSION, InstallRecord, PayloadManifest, extract_bundle, format_bytes,
+    read_manifest, short_sha256, write_file_atomic,
 };
-use crate::win_ops::{self, InstallConfig};
+use crate::win_ops::{self, DISK_HEADROOM_BYTES, InstallConfig};
 
 #[derive(Debug, Clone)]
 pub enum InstallEvent {
@@ -47,8 +48,33 @@ where
     });
 
     if let Err(reason) = win_ops::probe_dir_writable(dir) {
-        anyhow::bail!("{reason}");
+        bail!("{reason}");
     }
+
+    // Pre-flight manifest & disk space check (enforced in both GUI and silent modes).
+    let (preview_manifest, _) = read_manifest(pkg_bytes)?;
+    let required_with_headroom = preview_manifest
+        .total_uncompressed
+        .saturating_add(DISK_HEADROOM_BYTES);
+    if let Some((avail, _)) = win_ops::available_disk_space(dir)
+        && avail < required_with_headroom
+    {
+        bail!(
+            "Insufficient disk space in {} ({} available, {} required).",
+            dir.display(),
+            format_bytes(avail),
+            format_bytes(required_with_headroom)
+        );
+    }
+
+    // Pre-flight lock check before touching any files.
+    if let Err(reason) = win_ops::probe_binary_unlocked(dir) {
+        bail!("{reason}");
+    }
+
+    // Capture any prior install before updating Uninstall registry so a relocated upgrade cleans old PATH.
+    let prior_install = win_ops::detect_existing_install();
+
     fs::create_dir_all(dir)
         .with_context(|| format!("failed to create directory {}", dir.display()))?;
     emit(InstallEvent::Log {
@@ -56,7 +82,7 @@ where
         message: format!("Prepared target directory {}", dir.display()),
     });
 
-    // Extract compressed payload with live SHA-256 verification (4% -> 76%)
+    // Transactional extraction with live SHA-256 verification and automatic rollback on failure (6% -> 76%).
     let mut last_file = String::new();
     let manifest: PayloadManifest = extract_bundle(pkg_bytes, dir, |rel, done, total| {
         let frac = (done as f64 / total.max(1) as f64) as f32;
@@ -86,31 +112,18 @@ where
                 "Verified {} ({}, sha256 {}...)",
                 f.rel_path,
                 format_bytes(f.uncompressed_size),
-                &f.sha256[..12]
+                short_sha256(&f.sha256, 12)
             ),
         });
     }
-
-    // Write install_manifest.json so uninstall.exe knows exact files & integrations to clean up.
-    let record = InstallRecord {
-        version: APP_VERSION.to_string(),
-        install_dir: dir.to_string_lossy().into_owned(),
-        files: manifest.files.iter().map(|f| f.rel_path.clone()).collect(),
-        create_desktop_shortcut: cfg.create_desktop_shortcut,
-        create_start_menu: cfg.create_start_menu,
-        associate_vrev: cfg.associate_vrev,
-        add_context_menu: cfg.add_context_menu,
-        add_to_path: cfg.add_to_path,
-        register_uninstall: cfg.register_uninstall,
-    };
-    let rec_json = serde_json::to_string_pretty(&record)?;
-    fs::write(dir.join("install_manifest.json"), rec_json)?;
 
     let exe_path = dir.join("void-reverse.exe");
     let uninst_path = dir.join("uninstall.exe");
     let ico_path = dir.join("app.ico");
     let mut shortcuts = Vec::new();
     let mut integrations = Vec::new();
+    let mut created_desktop_lnk: Option<String> = None;
+    let mut created_start_menu: Option<String> = None;
 
     // Start Menu shortcuts (78%)
     if cfg.create_start_menu {
@@ -135,6 +148,7 @@ where
                 &ico_path,
                 "Uninstall Void-Reverse",
             )?;
+            created_start_menu = Some(sm_dir.to_string_lossy().into_owned());
             shortcuts.push("Start Menu".to_string());
             emit(InstallEvent::Log {
                 ok: true,
@@ -143,28 +157,47 @@ where
         }
     }
 
-    // Desktop shortcut (82%)
+    // Desktop shortcut (82%) — uses SHGetKnownFolderPath(FOLDERID_Desktop) so OneDrive Desktops work.
     if cfg.create_desktop_shortcut {
         emit(InstallEvent::Progress {
             percent: 0.82,
             headline: "Creating Desktop shortcut...".to_string(),
         });
         if let Some(desk) = win_ops::desktop_dir() {
+            let lnk = desk.join("Void-Reverse.lnk");
             win_ops::create_shortcut(
-                &desk.join("Void-Reverse.lnk"),
+                &lnk,
                 &exe_path,
                 "",
                 dir,
                 &ico_path,
                 "Void-Reverse — Binary Analysis & Decompiler Workstation",
             )?;
+            created_desktop_lnk = Some(lnk.to_string_lossy().into_owned());
             shortcuts.push("Desktop".to_string());
             emit(InstallEvent::Log {
                 ok: true,
-                message: format!("Created Desktop shortcut ({})", desk.join("Void-Reverse.lnk").display()),
+                message: format!("Created Desktop shortcut ({})", lnk.display()),
             });
         }
     }
+
+    // Atomically write install_manifest.json with exact resolved shortcut paths.
+    let record = InstallRecord {
+        version: APP_VERSION.to_string(),
+        install_dir: dir.to_string_lossy().into_owned(),
+        files: manifest.files.iter().map(|f| f.rel_path.clone()).collect(),
+        create_desktop_shortcut: cfg.create_desktop_shortcut,
+        create_start_menu: cfg.create_start_menu,
+        associate_vrev: cfg.associate_vrev,
+        add_context_menu: cfg.add_context_menu,
+        add_to_path: cfg.add_to_path,
+        register_uninstall: cfg.register_uninstall,
+        desktop_shortcut_path: created_desktop_lnk,
+        start_menu_folder_path: created_start_menu,
+    };
+    let rec_json = serde_json::to_string_pretty(&record)?;
+    write_file_atomic(&dir.join("install_manifest.json"), rec_json.as_bytes())?;
 
     // Apps & Features registration (86%)
     if cfg.register_uninstall {
@@ -198,23 +231,42 @@ where
     if cfg.add_context_menu {
         emit(InstallEvent::Progress {
             percent: 0.94,
-            headline: "Registering Explorer 'Open with Void-Reverse' menu...".to_string(),
+            headline: "Registering Explorer context menu...".to_string(),
         });
         win_ops::register_context_menu(dir)?;
         integrations.push("Context Menu".to_string());
         emit(InstallEvent::Log {
             ok: true,
-            message: "Added Explorer context menu for .exe, .dll, .so, .sys, .elf, .dylib, .bin".to_string(),
+            message: "Added Explorer context menu for .exe, .dll, .so, .sys, .elf, .dylib, .bin"
+                .to_string(),
         });
+    }
+
+    // Remove stale prior install dir from PATH when relocating an upgrade.
+    let mut path_changed = false;
+    if let Some(prev) = &prior_install {
+        let new_key = win_ops::normalize_dir_key(&dir.to_string_lossy());
+        let old_key = win_ops::normalize_dir_key(&prev.install_dir);
+        if !old_key.is_empty()
+            && old_key != new_key
+            && win_ops::remove_from_user_path(Path::new(&prev.install_dir)).unwrap_or(false)
+        {
+            path_changed = true;
+            emit(InstallEvent::Log {
+                ok: true,
+                message: format!("Removed previous location from User PATH ({})", prev.install_dir),
+            });
+        }
     }
 
     // User PATH (97%)
     if cfg.add_to_path {
         emit(InstallEvent::Progress {
             percent: 0.97,
-            headline: "Updating User PATH environment variable...".to_string(),
+            headline: "Updating User PATH...".to_string(),
         });
         let added = win_ops::add_to_user_path(dir)?;
+        path_changed |= added;
         integrations.push("PATH".to_string());
         emit(InstallEvent::Log {
             ok: true,
@@ -227,10 +279,15 @@ where
     }
 
     // Broadcast shell/env change (99%)
-    if cfg.register_uninstall || cfg.associate_vrev || cfg.add_context_menu || cfg.add_to_path {
+    if cfg.register_uninstall
+        || cfg.associate_vrev
+        || cfg.add_context_menu
+        || cfg.add_to_path
+        || path_changed
+    {
         emit(InstallEvent::Progress {
             percent: 0.99,
-            headline: "Refreshing Windows Shell and Environment...".to_string(),
+            headline: "Refreshing Windows Shell...".to_string(),
         });
         win_ops::notify_shell_and_env();
     }
@@ -250,7 +307,7 @@ where
     emit(InstallEvent::Log {
         ok: true,
         message: format!(
-            "Void-Reverse v{APP_VERSION} installed cleanly ({} files, {})",
+            "Void-Reverse v{APP_VERSION} installed ({} files, {})",
             summary.files_installed,
             format_bytes(summary.total_bytes)
         ),

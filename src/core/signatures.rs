@@ -128,18 +128,52 @@ fn wildcard_mask_for_insn(arch: &Architecture, insn: &Instruction) -> Vec<bool> 
             }
         }
         Architecture::X86_64 | Architecture::X86 => {
-            // Wildcard rel32 branch/call displacements and RIP-relative / abs32 displacements
-            if (insn.branch_target.is_some() || insn.mem_ref.is_some()) && n >= 5 {
+            // Use iced_x86 ConstantOffsets so `cmp [rip+disp32], imm8` / `mov [rip+disp32], imm32`
+            // wildcard ONLY the relocation-sensitive displacement bytes, not the trailing immediate!
+            let bitness = if matches!(arch, Architecture::X86_64) {
+                64
+            } else {
+                32
+            };
+            let mut decoder = iced_x86::Decoder::with_ip(
+                bitness,
+                &insn.bytes,
+                insn.va,
+                iced_x86::DecoderOptions::NONE,
+            );
+            let mut x86_insn = iced_x86::Instruction::default();
+            decoder.decode_out(&mut x86_insn);
+            if !x86_insn.is_invalid() && x86_insn.len() == n {
+                let co = decoder.get_constant_offsets(&x86_insn);
+                let mark = |wild: &mut [bool], off: usize, sz: usize| {
+                    if sz > 0 && off < wild.len() {
+                        let end = off.saturating_add(sz).min(wild.len());
+                        for slot in &mut wild[off..end] {
+                            *slot = true;
+                        }
+                    }
+                };
+                let wildcard_disp = co.has_displacement()
+                    && (insn.mem_ref.is_some()
+                        || x86_insn.is_ip_rel_memory_operand()
+                        || insn.mem_operand.as_ref().is_some_and(|m| {
+                            m.disp.unsigned_abs() > 0x1000 && co.displacement_size() >= 4
+                        }));
+                if wildcard_disp {
+                    mark(&mut wild, co.displacement_offset(), co.displacement_size());
+                }
+                if insn.branch_target.is_some() && co.has_immediate() {
+                    mark(&mut wild, co.immediate_offset(), co.immediate_size());
+                }
+                if insn.branch_target.is_some() && co.has_immediate2() {
+                    mark(&mut wild, co.immediate_offset2(), co.immediate_size2());
+                }
+            } else if (insn.branch_target.is_some() || insn.mem_ref.is_some()) && n >= 5 {
                 for slot in &mut wild[n - 4..n] {
                     *slot = true;
                 }
             } else if insn.branch_target.is_some() && n == 2 {
-                // short rel8 branch
                 wild[1] = true;
-            } else if n >= 6 && insn.mem_operand.as_ref().is_some_and(|m| m.disp.abs() > 0x1000) {
-                for slot in &mut wild[n - 4..n] {
-                    *slot = true;
-                }
             }
         }
         _ => {}

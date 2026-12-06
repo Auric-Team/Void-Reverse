@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
-use void_reverse_installer::bundle::{format_bytes, pack_bundle};
+use void_reverse_installer::bundle::{format_bytes, pack_bundle, short_sha256};
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -53,7 +53,7 @@ fn main() -> Result<()> {
             f.rel_path,
             format_bytes(f.uncompressed_size),
             format_bytes(f.compressed_size),
-            &f.sha256[..16]
+            short_sha256(&f.sha256, 16)
         );
     }
     Ok(())

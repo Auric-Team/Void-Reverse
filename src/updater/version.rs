@@ -127,7 +127,7 @@ fn parse_loose_numeric_version(raw: &str, extra_pre: Option<&str>) -> Option<Ver
 /// Parse an RFC3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`) into UTC Unix seconds.
 pub fn parse_rfc3339_unix(input: &str) -> Option<i64> {
     let s = input.trim();
-    if s.len() < 20 {
+    if s.len() < 20 || !s.is_ascii() {
         return None;
     }
     let bytes = s.as_bytes();
@@ -282,8 +282,23 @@ pub fn compare_release(
                 let _ = allow_downgrade;
                 ReleaseComparison::Downgrade
             } else {
-                // Same SemVer: check whether the remote release is strictly newer by date.
-                compare_same_version_by_date(remote_ts, installed_ts, build_ts)
+                // Same SemVer: only honor `installed_ts` when `installed_tag` is absent or matches
+                // the running version/remote tag (avoids stale timestamps after external installer upgrades).
+                let tag_matches_running = match installed_tag {
+                    None => true,
+                    Some(it) => {
+                        let t = it.trim();
+                        t.eq_ignore_ascii_case(current_version.trim())
+                            || t.eq_ignore_ascii_case(remote_tag.trim())
+                            || parse_release_version(t).as_ref() == Some(&cur)
+                    }
+                };
+                let effective_installed_ts = if tag_matches_running {
+                    installed_ts
+                } else {
+                    None
+                };
+                compare_same_version_by_date(remote_ts, effective_installed_ts, build_ts)
             }
         }
         // Non-SemVer / rolling date-tagged release (e.g. "nightly" / "latest-win"):
@@ -312,7 +327,11 @@ fn compare_same_version_by_date(
         return ReleaseComparison::UpToDate;
     };
     if let Some(it) = installed_ts {
-        if rt > it {
+        let baseline = match build_ts {
+            Some(bt) => it.max(bt),
+            None => it,
+        };
+        if rt > baseline {
             return ReleaseComparison::NewerByDate;
         }
         return ReleaseComparison::UpToDate;
@@ -434,5 +453,24 @@ mod tests {
             ),
             ReleaseComparison::Downgrade
         );
+
+        // Stale updater.json from v0.2.0 after external Setup.exe upgrade to v0.2.2
+        // must NOT trigger a false NewerByDate update on v0.2.2!
+        assert_eq!(
+            compare_release(
+                "0.2.2",
+                Some("2026-12-06T12:00:00Z"),
+                Some("v0.2.0"),
+                Some("2026-12-01T00:00:00Z"),
+                "v0.2.2",
+                Some("2026-12-06T12:05:00Z"),
+                false
+            ),
+            ReleaseComparison::UpToDate
+        );
+
+        // Non-ASCII timestamps never panic on byte slicing.
+        assert_eq!(parse_rfc3339_unix("2026-12-06T12:00:00éZ"), None);
+        assert_eq!(parse_rfc3339_unix("éééé-12-06T12:00:00Z"), None);
     }
 }

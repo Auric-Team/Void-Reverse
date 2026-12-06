@@ -7,6 +7,66 @@ use crate::decompiler::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
+struct EmitCtx<'a> {
+    is_void: bool,
+    ret_is_ptr: bool,
+    cc_kw: &'a str,
+    arity_map: Option<&'a FxHashMap<u64, usize>>,
+    annotations: &'a ProjectAnnotations,
+    ptr_vars: FxHashSet<&'a str>,
+}
+
+fn is_ptr_type_str(ty: &str) -> bool {
+    ty.trim_end().ends_with('*')
+}
+
+fn is_ptr_like_expr(expr: &IrExpr, ptr_vars: &FxHashSet<&str>) -> bool {
+    match expr {
+        IrExpr::Symbol { .. } | IrExpr::StrLit { .. } | IrExpr::AddrOf(_) => true,
+        IrExpr::Var(v) => ptr_vars.contains(v.as_str()),
+        IrExpr::Cast { ty, .. } => is_ptr_type_str(ty),
+        IrExpr::Deref { ptr, .. } => {
+            if let IrExpr::AddrOf(inner) = ptr.as_ref() {
+                matches!(inner.as_ref(), IrExpr::Symbol { .. } | IrExpr::Var(_))
+                    && is_ptr_like_expr(inner, ptr_vars)
+            } else {
+                false
+            }
+        }
+        IrExpr::Ternary { then_e, else_e, .. } => {
+            matches!(then_e.as_ref(), IrExpr::StrLit { .. })
+                && matches!(else_e.as_ref(), IrExpr::StrLit { .. })
+        }
+        _ => false,
+    }
+}
+
+fn callee_param_is_ptr(annotations: &ProjectAnnotations, callee_va: u64, param_idx: usize) -> bool {
+    if let Some(proto_str) = annotations.func_prototypes.get(&callee_va) {
+        if let Ok(proto) = crate::core::types_db::parse_function_prototype(proto_str) {
+            if let Some(p) = proto.params.get(param_idx) {
+                return is_ptr_type_str(&p.type_name);
+            }
+        }
+    }
+    let default_name = format!("a{}", param_idx + 1);
+    if let Some(vt_map) = annotations.var_types.get(&callee_va) {
+        if let Some(ty) = vt_map.get(&default_name) {
+            return is_ptr_type_str(ty);
+        }
+        if let Some(renamed) = annotations
+            .var_renames
+            .get(&callee_va)
+            .and_then(|m| m.get(&default_name))
+        {
+            if let Some(ty) = vt_map.get(renamed) {
+                return is_ptr_type_str(ty);
+            }
+        }
+    }
+    false
+}
+
 struct LineEmitter {
     lines: Vec<DecompiledLine>,
     /// 0-based first line index per VA (matches UI `uniform_list` indexing directly!)
@@ -209,7 +269,27 @@ pub fn emit_function_with_arity(
 
     let mut has_stmts = false;
     let is_void = func.return_type == "void";
-    emit_stmt_node(&mut em, body, 1, is_void, cc_kw, arity_map, &mut has_stmts, 0);
+    let ret_is_ptr = is_ptr_type_str(&func.return_type);
+    let mut ptr_vars: FxHashSet<&str> = FxHashSet::default();
+    for (ty, pname) in &func.params {
+        if is_ptr_type_str(ty) {
+            ptr_vars.insert(pname.as_str());
+        }
+    }
+    for local in &func.locals {
+        if is_ptr_type_str(&local.ty) {
+            ptr_vars.insert(local.name.as_str());
+        }
+    }
+    let ctx = EmitCtx {
+        is_void,
+        ret_is_ptr,
+        cc_kw,
+        arity_map,
+        annotations,
+        ptr_vars,
+    };
+    emit_stmt_node(&mut em, body, 1, &ctx, &mut has_stmts, 0);
 
     // Guarantee every emitted `goto LABEL_id` has a defined target label (100% valid C even on depth-capped CFGs)
     let missing_labels: Vec<usize> = em
@@ -233,15 +313,21 @@ pub fn emit_function_with_arity(
     }
 
     if !has_stmts {
-        // Clean void return instead of stray bare `;`
-        em.push_line(
-            vec![func.va],
-            1,
+        // Emit valid return for both void and non-void signatures (GCC 14/15 -Wreturn-mismatch)
+        let toks = if is_void {
             vec![
                 DecompiledToken::new("return", DecompiledTokenKind::Keyword, None),
                 DecompiledToken::new(";", DecompiledTokenKind::Punctuation, None),
-            ],
-        );
+            ]
+        } else {
+            vec![
+                DecompiledToken::new("return", DecompiledTokenKind::Keyword, None),
+                DecompiledToken::new(" ", DecompiledTokenKind::Punctuation, None),
+                DecompiledToken::new("0", DecompiledTokenKind::Number, None),
+                DecompiledToken::new(";", DecompiledTokenKind::Punctuation, None),
+            ]
+        };
+        em.push_line(vec![func.va], 1, toks);
     }
 
     em.push_line(
@@ -293,14 +379,11 @@ pub fn emit_function_with_arity(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_stmt_node(
     em: &mut LineEmitter,
     node: &StmtNode,
     indent: u8,
-    is_void: bool,
-    cc_kw: &str,
-    arity_map: Option<&FxHashMap<u64, usize>>,
+    ctx: &EmitCtx<'_>,
     has_stmts: &mut bool,
     depth: usize,
 ) {
@@ -310,7 +393,7 @@ fn emit_stmt_node(
     match node {
         StmtNode::Seq(items) => {
             for item in items {
-                emit_stmt_node(em, item, indent, is_void, cc_kw, arity_map, has_stmts, depth + 1);
+                emit_stmt_node(em, item, indent, ctx, has_stmts, depth + 1);
             }
         }
         StmtNode::Label(id) => {
@@ -364,7 +447,7 @@ fn emit_stmt_node(
         }
         StmtNode::BlockStmts { stmts, .. } => {
             for stmt in stmts {
-                emit_ir_stmt(em, stmt, indent, is_void, cc_kw, arity_map, has_stmts);
+                emit_ir_stmt(em, stmt, indent, ctx, has_stmts);
             }
         }
         StmtNode::If {
@@ -381,9 +464,7 @@ fn emit_stmt_node(
                 then_branch,
                 else_branch.as_deref(),
                 indent,
-                is_void,
-                cc_kw,
-                arity_map,
+                ctx,
                 has_stmts,
                 depth,
             );
@@ -398,7 +479,7 @@ fn emit_stmt_node(
                 DecompiledToken::new("while", DecompiledTokenKind::Keyword, None),
                 DecompiledToken::new(" ( ", DecompiledTokenKind::Punctuation, None),
             ];
-            emit_expr_tokens(cond, cc_kw, arity_map, &mut toks);
+            emit_expr_tokens(cond, ctx, &mut toks);
             toks.push(DecompiledToken::new(" )", DecompiledTokenKind::Punctuation, None));
             em.push_line(cond_vas.clone(), indent, toks);
             em.push_line(
@@ -406,7 +487,7 @@ fn emit_stmt_node(
                 indent,
                 vec![DecompiledToken::new("{", DecompiledTokenKind::Punctuation, None)],
             );
-            emit_stmt_node(em, body, indent.saturating_add(1), is_void, cc_kw, arity_map, has_stmts, depth + 1);
+            emit_stmt_node(em, body, indent.saturating_add(1), ctx, has_stmts, depth + 1);
             em.push_line(
                 Vec::new(),
                 indent,
@@ -429,13 +510,13 @@ fn emit_stmt_node(
                 indent,
                 vec![DecompiledToken::new("{", DecompiledTokenKind::Punctuation, None)],
             );
-            emit_stmt_node(em, body, indent.saturating_add(1), is_void, cc_kw, arity_map, has_stmts, depth + 1);
+            emit_stmt_node(em, body, indent.saturating_add(1), ctx, has_stmts, depth + 1);
             let mut toks = vec![
                 DecompiledToken::new("} ", DecompiledTokenKind::Punctuation, None),
                 DecompiledToken::new("while", DecompiledTokenKind::Keyword, None),
                 DecompiledToken::new(" ( ", DecompiledTokenKind::Punctuation, None),
             ];
-            emit_expr_tokens(cond, cc_kw, arity_map, &mut toks);
+            emit_expr_tokens(cond, ctx, &mut toks);
             toks.push(DecompiledToken::new(" );", DecompiledTokenKind::Punctuation, None));
             em.push_line(cond_vas.clone(), indent, toks);
         }
@@ -457,11 +538,11 @@ fn emit_stmt_node(
                 DecompiledToken::new("for", DecompiledTokenKind::Keyword, None),
                 DecompiledToken::new(" ( ", DecompiledTokenKind::Punctuation, None),
             ];
-            emit_inline_assign_tokens(init, cc_kw, arity_map, &mut toks);
+            emit_inline_assign_tokens(init, ctx, &mut toks);
             toks.push(DecompiledToken::new("; ", DecompiledTokenKind::Punctuation, None));
-            emit_expr_tokens(cond, cc_kw, arity_map, &mut toks);
+            emit_expr_tokens(cond, ctx, &mut toks);
             toks.push(DecompiledToken::new("; ", DecompiledTokenKind::Punctuation, None));
-            emit_inline_step_tokens(step, cc_kw, arity_map, &mut toks);
+            emit_inline_step_tokens(step, ctx, &mut toks);
             toks.push(DecompiledToken::new(" )", DecompiledTokenKind::Punctuation, None));
             em.push_line(vas, indent, toks);
             em.push_line(
@@ -469,7 +550,7 @@ fn emit_stmt_node(
                 indent,
                 vec![DecompiledToken::new("{", DecompiledTokenKind::Punctuation, None)],
             );
-            emit_stmt_node(em, body, indent.saturating_add(1), is_void, cc_kw, arity_map, has_stmts, depth + 1);
+            emit_stmt_node(em, body, indent.saturating_add(1), ctx, has_stmts, depth + 1);
             em.push_line(
                 Vec::new(),
                 indent,
@@ -487,7 +568,7 @@ fn emit_stmt_node(
                 DecompiledToken::new("switch", DecompiledTokenKind::Keyword, None),
                 DecompiledToken::new(" ( ", DecompiledTokenKind::Punctuation, None),
             ];
-            emit_binary_operand(expr, cc_kw, arity_map, &mut toks, 0);
+            emit_as_int_if_ptr_like(expr, ctx, &mut toks, 0);
             toks.push(DecompiledToken::new(" )", DecompiledTokenKind::Punctuation, None));
             em.push_line(cond_vas.clone(), indent, toks);
             em.push_line(
@@ -507,7 +588,7 @@ fn emit_stmt_node(
                         ],
                     );
                 }
-                emit_stmt_node(em, case_body, indent.saturating_add(2), is_void, cc_kw, arity_map, has_stmts, depth + 1);
+                emit_stmt_node(em, case_body, indent.saturating_add(2), ctx, has_stmts, depth + 1);
                 em.push_line(
                     Vec::new(),
                     indent.saturating_add(2),
@@ -526,7 +607,7 @@ fn emit_stmt_node(
                         DecompiledToken::new(":", DecompiledTokenKind::Punctuation, None),
                     ],
                 );
-                emit_stmt_node(em, def, indent.saturating_add(2), is_void, cc_kw, arity_map, has_stmts, depth + 1);
+                emit_stmt_node(em, def, indent.saturating_add(2), ctx, has_stmts, depth + 1);
                 em.push_line(
                     Vec::new(),
                     indent.saturating_add(2),
@@ -554,9 +635,7 @@ fn emit_if_chain_iter(
     first_then: &StmtNode,
     first_else: Option<&StmtNode>,
     indent: u8,
-    is_void: bool,
-    cc_kw: &str,
-    arity_map: Option<&FxHashMap<u64, usize>>,
+    ctx: &EmitCtx<'_>,
     has_stmts: &mut bool,
     depth: usize,
 ) {
@@ -574,7 +653,7 @@ fn emit_if_chain_iter(
             toks.push(DecompiledToken::new("if", DecompiledTokenKind::Keyword, None));
         }
         toks.push(DecompiledToken::new(" ( ", DecompiledTokenKind::Punctuation, None));
-        emit_expr_tokens(cur_cond, cc_kw, arity_map, &mut toks);
+        emit_expr_tokens(cur_cond, ctx, &mut toks);
         toks.push(DecompiledToken::new(" )", DecompiledTokenKind::Punctuation, None));
         em.push_line(cur_vas.to_vec(), indent, toks);
         em.push_line(
@@ -586,9 +665,7 @@ fn emit_if_chain_iter(
             em,
             cur_then,
             indent.saturating_add(1),
-            is_void,
-            cc_kw,
-            arity_map,
+            ctx,
             has_stmts,
             depth + 1,
         );
@@ -626,9 +703,7 @@ fn emit_if_chain_iter(
                     em,
                     eb,
                     indent.saturating_add(1),
-                    is_void,
-                    cc_kw,
-                    arity_map,
+                    ctx,
                     has_stmts,
                     depth + 1,
                 );
@@ -646,21 +721,23 @@ fn emit_if_chain_iter(
 
 fn emit_inline_assign_tokens(
     stmt: &IrStmt,
-    cc_kw: &str,
-    arity_map: Option<&FxHashMap<u64, usize>>,
+    ctx: &EmitCtx<'_>,
     toks: &mut Vec<DecompiledToken>,
 ) {
     if let IrStmt::Assign { dst, expr, .. } = stmt {
         toks.push(DecompiledToken::var_tok(dst));
         toks.push(DecompiledToken::new(" = ", DecompiledTokenKind::Operator, None));
-        emit_expr_tokens(expr, cc_kw, arity_map, toks);
+        if ctx.ptr_vars.contains(dst.as_str()) {
+            emit_expr_tokens(expr, ctx, toks);
+        } else {
+            emit_as_int_if_ptr_like(expr, ctx, toks, 0);
+        }
     }
 }
 
 fn emit_inline_step_tokens(
     stmt: &IrStmt,
-    cc_kw: &str,
-    arity_map: Option<&FxHashMap<u64, usize>>,
+    ctx: &EmitCtx<'_>,
     toks: &mut Vec<DecompiledToken>,
 ) {
     if let IrStmt::Assign { dst, expr, .. } = stmt {
@@ -683,23 +760,20 @@ fn emit_inline_step_tokens(
                         DecompiledTokenKind::Operator,
                         None,
                     ));
-                    emit_binary_operand(rhs, cc_kw, arity_map, toks, 0);
+                    emit_as_int_if_ptr_like(rhs, ctx, toks, 0);
                     return;
                 }
             }
         }
-        emit_inline_assign_tokens(stmt, cc_kw, arity_map, toks);
+        emit_inline_assign_tokens(stmt, ctx, toks);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_ir_stmt(
     em: &mut LineEmitter,
     stmt: &IrStmt,
     indent: u8,
-    is_void: bool,
-    cc_kw: &str,
-    arity_map: Option<&FxHashMap<u64, usize>>,
+    ctx: &EmitCtx<'_>,
     has_stmts: &mut bool,
 ) {
     let vas = stmt.all_vas();
@@ -731,7 +805,7 @@ fn emit_ir_stmt(
                             DecompiledTokenKind::Operator,
                             None,
                         ));
-                        emit_binary_operand(rhs, cc_kw, arity_map, &mut toks, 0);
+                        emit_as_int_if_ptr_like(rhs, ctx, &mut toks, 0);
                         emitted_compound = true;
                     }
                 }
@@ -739,7 +813,11 @@ fn emit_ir_stmt(
             if !emitted_compound {
                 toks.push(DecompiledToken::var_tok(dst));
                 toks.push(DecompiledToken::new(" = ", DecompiledTokenKind::Operator, None));
-                emit_expr_tokens(expr, cc_kw, arity_map, &mut toks);
+                if ctx.ptr_vars.contains(dst.as_str()) {
+                    emit_expr_tokens(expr, ctx, &mut toks);
+                } else {
+                    emit_as_int_if_ptr_like(expr, ctx, &mut toks, 0);
+                }
             }
             toks.push(DecompiledToken::new(";", DecompiledTokenKind::Punctuation, None));
             if let Some(c) = comment {
@@ -766,9 +844,9 @@ fn emit_ir_stmt(
                 DecompiledToken::type_tok(cast_ty),
                 DecompiledToken::new(")(", DecompiledTokenKind::Punctuation, None),
             ];
-            emit_expr_tokens(ptr, cc_kw, arity_map, &mut toks);
+            emit_expr_tokens(ptr, ctx, &mut toks);
             toks.push(DecompiledToken::new(") = ", DecompiledTokenKind::Operator, None));
-            emit_expr_tokens(value, cc_kw, arity_map, &mut toks);
+            emit_as_int_if_ptr_like(value, ctx, &mut toks, 0);
             toks.push(DecompiledToken::new(";", DecompiledTokenKind::Punctuation, None));
             if let Some(c) = comment {
                 toks.push(DecompiledToken::new(
@@ -794,11 +872,11 @@ fn emit_ir_stmt(
                 DecompiledToken::type_tok(cast_ty),
                 DecompiledToken::new(")", DecompiledTokenKind::Punctuation, None),
             ];
-            emit_expr_tokens(base, cc_kw, arity_map, &mut toks);
+            emit_expr_tokens(base, ctx, &mut toks);
             toks.push(DecompiledToken::new(")[", DecompiledTokenKind::Punctuation, None));
-            emit_expr_tokens(index, cc_kw, arity_map, &mut toks);
+            emit_as_int_if_ptr_like(index, ctx, &mut toks, 0);
             toks.push(DecompiledToken::new("] = ", DecompiledTokenKind::Operator, None));
-            emit_expr_tokens(value, cc_kw, arity_map, &mut toks);
+            emit_as_int_if_ptr_like(value, ctx, &mut toks, 0);
             toks.push(DecompiledToken::new(";", DecompiledTokenKind::Punctuation, None));
             if let Some(c) = comment {
                 toks.push(DecompiledToken::new(
@@ -819,7 +897,7 @@ fn emit_ir_stmt(
         } => {
             *has_stmts = true;
             let mut toks = Vec::new();
-            emit_expr_tokens(base, cc_kw, arity_map, &mut toks);
+            emit_expr_tokens(base, ctx, &mut toks);
             toks.push(DecompiledToken::new(
                 if *is_ptr { "->" } else { "." },
                 DecompiledTokenKind::Operator,
@@ -827,7 +905,7 @@ fn emit_ir_stmt(
             ));
             toks.push(DecompiledToken::field_tok(field_name));
             toks.push(DecompiledToken::new(" = ", DecompiledTokenKind::Operator, None));
-            emit_expr_tokens(value, cc_kw, arity_map, &mut toks);
+            emit_expr_tokens(value, ctx, &mut toks);
             toks.push(DecompiledToken::new(";", DecompiledTokenKind::Punctuation, None));
             if let Some(c) = comment {
                 toks.push(DecompiledToken::new(
@@ -851,7 +929,7 @@ fn emit_ir_stmt(
                 toks.push(DecompiledToken::var_tok(res));
                 toks.push(DecompiledToken::new(" = ", DecompiledTokenKind::Operator, None));
             }
-            emit_call_tokens(target, args, cc_kw, arity_map, &mut toks);
+            emit_call_tokens(target, args, ctx, &mut toks);
             toks.push(DecompiledToken::new(";", DecompiledTokenKind::Punctuation, None));
             if let Some(c) = comment {
                 toks.push(DecompiledToken::new(
@@ -864,10 +942,10 @@ fn emit_ir_stmt(
         }
         IrStmt::Return { value, comment, .. } => {
             *has_stmts = true;
-            if is_void {
+            if ctx.is_void {
                 if let Some(v) = value {
                     let mut expr_toks = Vec::new();
-                    emit_expr_tokens(v, cc_kw, arity_map, &mut expr_toks);
+                    emit_expr_tokens(v, ctx, &mut expr_toks);
                     expr_toks.push(DecompiledToken::new(";", DecompiledTokenKind::Punctuation, None));
                     em.push_line(vas.clone(), indent, expr_toks);
                 }
@@ -887,7 +965,11 @@ fn emit_ir_stmt(
                 let mut toks = vec![DecompiledToken::new("return", DecompiledTokenKind::Keyword, None)];
                 if let Some(v) = value {
                     toks.push(DecompiledToken::new(" ", DecompiledTokenKind::Punctuation, None));
-                    emit_expr_tokens(v, cc_kw, arity_map, &mut toks);
+                    if ctx.ret_is_ptr {
+                        emit_expr_tokens(v, ctx, &mut toks);
+                    } else {
+                        emit_as_int_if_ptr_like(v, ctx, &mut toks, 0);
+                    }
                 } else {
                     toks.push(DecompiledToken::new(" ", DecompiledTokenKind::Punctuation, None));
                     toks.push(DecompiledToken::new("0", DecompiledTokenKind::Number, None));
@@ -944,31 +1026,36 @@ fn format_i64_imm(n: i64) -> String {
 
 fn fn_ptr_cast_suffix(cc_kw: &str) -> String {
     if cc_kw.is_empty() {
-        " (*)())".to_string()
+        " (*)(__VOID_VARARGS))".to_string()
     } else {
-        format!(" ({cc_kw} *)())")
+        format!(" (__VOID_VARARGS_CC({cc_kw}) *)(__VOID_VARARGS))")
     }
 }
 
 fn emit_call_tokens(
     target: &CallTarget,
     args: &[IrExpr],
-    cc_kw: &str,
-    arity_map: Option<&FxHashMap<u64, usize>>,
+    ctx: &EmitCtx<'_>,
     toks: &mut Vec<DecompiledToken>,
 ) {
+    let mut fixed_callee_va: Option<u64> = None;
     match target {
         CallTarget::Direct { va, name } => {
-            let needs_cast = *va != 0
-                && arity_map
-                    .and_then(|m| m.get(va))
-                    .is_some_and(|&expected| expected != args.len());
+            let expected_arity = if *va != 0 {
+                ctx.arity_map.and_then(|m| m.get(va)).copied()
+            } else {
+                None
+            };
+            let needs_cast = expected_arity.is_some_and(|expected| expected != args.len());
+            if expected_arity.is_some_and(|expected| expected == args.len()) {
+                fixed_callee_va = Some(*va);
+            }
             let target_va_opt = (*va != 0).then_some(*va);
             if needs_cast {
                 toks.push(DecompiledToken::new("((", DecompiledTokenKind::Punctuation, None));
                 toks.push(DecompiledToken::type_tok("__int64"));
                 toks.push(DecompiledToken::new(
-                    fn_ptr_cast_suffix(cc_kw),
+                    fn_ptr_cast_suffix(ctx.cc_kw),
                     DecompiledTokenKind::Punctuation,
                     None,
                 ));
@@ -990,11 +1077,11 @@ fn emit_call_tokens(
             toks.push(DecompiledToken::new("((", DecompiledTokenKind::Punctuation, None));
             toks.push(DecompiledToken::type_tok("__int64"));
             toks.push(DecompiledToken::new(
-                fn_ptr_cast_suffix(cc_kw),
+                fn_ptr_cast_suffix(ctx.cc_kw),
                 DecompiledTokenKind::Punctuation,
                 None,
             ));
-            emit_expr_tokens(expr, cc_kw, arity_map, toks);
+            emit_expr_tokens(expr, ctx, toks);
             toks.push(DecompiledToken::new(")", DecompiledTokenKind::Punctuation, None));
         }
     }
@@ -1003,24 +1090,24 @@ fn emit_call_tokens(
         if i > 0 {
             toks.push(DecompiledToken::new(", ", DecompiledTokenKind::Punctuation, None));
         }
-        emit_expr_tokens(arg, cc_kw, arity_map, toks);
+        if let Some(callee_va) = fixed_callee_va {
+            if !callee_param_is_ptr(ctx.annotations, callee_va, i) {
+                emit_as_int_if_ptr_like(arg, ctx, toks, 0);
+                continue;
+            }
+        }
+        emit_expr_tokens(arg, ctx, toks);
     }
     toks.push(DecompiledToken::new(")", DecompiledTokenKind::Punctuation, None));
 }
 
-fn emit_expr_tokens(
-    expr: &IrExpr,
-    cc_kw: &str,
-    arity_map: Option<&FxHashMap<u64, usize>>,
-    toks: &mut Vec<DecompiledToken>,
-) {
-    emit_expr_tokens_depth(expr, cc_kw, arity_map, toks, 0);
+fn emit_expr_tokens(expr: &IrExpr, ctx: &EmitCtx<'_>, toks: &mut Vec<DecompiledToken>) {
+    emit_expr_tokens_depth(expr, ctx, toks, 0);
 }
 
 fn emit_expr_tokens_depth(
     expr: &IrExpr,
-    cc_kw: &str,
-    arity_map: Option<&FxHashMap<u64, usize>>,
+    ctx: &EmitCtx<'_>,
     toks: &mut Vec<DecompiledToken>,
     depth: usize,
 ) {
@@ -1078,12 +1165,12 @@ fn emit_expr_tokens_depth(
         }
         IrExpr::AddrOf(inner) => {
             toks.push(DecompiledToken::new("&", DecompiledTokenKind::Operator, None));
-            emit_expr_tokens_depth(inner, cc_kw, arity_map, toks, next_d);
+            emit_expr_tokens_depth(inner, ctx, toks, next_d);
         }
         IrExpr::Deref { ptr, size, signed } => {
             if let IrExpr::AddrOf(inner) = ptr.as_ref() {
                 if matches!(inner.as_ref(), IrExpr::Symbol { .. } | IrExpr::Var(_)) {
-                    emit_expr_tokens_depth(inner, cc_kw, arity_map, toks, next_d);
+                    emit_expr_tokens_depth(inner, ctx, toks, next_d);
                     return;
                 }
             }
@@ -1091,7 +1178,7 @@ fn emit_expr_tokens_depth(
             toks.push(DecompiledToken::new("*(", DecompiledTokenKind::Punctuation, None));
             toks.push(DecompiledToken::type_tok(cast_ty));
             toks.push(DecompiledToken::new(")(", DecompiledTokenKind::Punctuation, None));
-            emit_expr_tokens_depth(ptr, cc_kw, arity_map, toks, next_d);
+            emit_expr_tokens_depth(ptr, ctx, toks, next_d);
             toks.push(DecompiledToken::new(")", DecompiledTokenKind::Punctuation, None));
         }
         IrExpr::Index {
@@ -1104,9 +1191,9 @@ fn emit_expr_tokens_depth(
             toks.push(DecompiledToken::new("((", DecompiledTokenKind::Punctuation, None));
             toks.push(DecompiledToken::type_tok(cast_ty));
             toks.push(DecompiledToken::new(")", DecompiledTokenKind::Punctuation, None));
-            emit_expr_tokens_depth(base, cc_kw, arity_map, toks, next_d);
+            emit_expr_tokens_depth(base, ctx, toks, next_d);
             toks.push(DecompiledToken::new(")[", DecompiledTokenKind::Punctuation, None));
-            emit_binary_operand(index, cc_kw, arity_map, toks, next_d);
+            emit_as_int_if_ptr_like(index, ctx, toks, next_d);
             toks.push(DecompiledToken::new("]", DecompiledTokenKind::Punctuation, None));
         }
         IrExpr::FieldAccess {
@@ -1115,7 +1202,7 @@ fn emit_expr_tokens_depth(
             is_ptr,
             ..
         } => {
-            emit_expr_tokens_depth(base, cc_kw, arity_map, toks, next_d);
+            emit_expr_tokens_depth(base, ctx, toks, next_d);
             toks.push(DecompiledToken::new(
                 if *is_ptr { "->" } else { "." },
                 DecompiledTokenKind::Operator,
@@ -1124,11 +1211,8 @@ fn emit_expr_tokens_depth(
             toks.push(DecompiledToken::field_tok(field_name));
         }
         IrExpr::Unary { op, expr } => {
-            let needs_int_cast = matches!(*op, "~" | "-")
-                && matches!(
-                    expr.as_ref(),
-                    IrExpr::AddrOf(_) | IrExpr::Symbol { .. } | IrExpr::StrLit { .. }
-                );
+            let needs_int_cast =
+                matches!(*op, "~" | "-") && is_ptr_like_expr(expr.as_ref(), &ctx.ptr_vars);
             let needs_parens = needs_int_cast
                 || matches!(expr.as_ref(), IrExpr::Binary { .. } | IrExpr::Ternary { .. });
             toks.push(DecompiledToken::new(*op, DecompiledTokenKind::Operator, None));
@@ -1140,7 +1224,7 @@ fn emit_expr_tokens_depth(
                 toks.push(DecompiledToken::type_tok("__int64"));
                 toks.push(DecompiledToken::new(")", DecompiledTokenKind::Punctuation, None));
             }
-            emit_expr_tokens_depth(expr, cc_kw, arity_map, toks, next_d);
+            emit_expr_tokens_depth(expr, ctx, toks, next_d);
             if needs_parens {
                 toks.push(DecompiledToken::new(")", DecompiledTokenKind::Punctuation, None));
             }
@@ -1151,7 +1235,7 @@ fn emit_expr_tokens_depth(
             if wrap_l {
                 toks.push(DecompiledToken::new("(", DecompiledTokenKind::Punctuation, None));
             }
-            emit_binary_operand(lhs, cc_kw, arity_map, toks, next_d);
+            emit_as_int_if_ptr_like(lhs, ctx, toks, next_d);
             if wrap_l {
                 toks.push(DecompiledToken::new(")", DecompiledTokenKind::Punctuation, None));
             }
@@ -1163,7 +1247,7 @@ fn emit_expr_tokens_depth(
             if wrap_r {
                 toks.push(DecompiledToken::new("(", DecompiledTokenKind::Punctuation, None));
             }
-            emit_binary_operand(rhs, cc_kw, arity_map, toks, next_d);
+            emit_as_int_if_ptr_like(rhs, ctx, toks, next_d);
             if wrap_r {
                 toks.push(DecompiledToken::new(")", DecompiledTokenKind::Punctuation, None));
             }
@@ -1176,22 +1260,35 @@ fn emit_expr_tokens_depth(
             if needs_parens {
                 toks.push(DecompiledToken::new("(", DecompiledTokenKind::Punctuation, None));
             }
-            emit_expr_tokens_depth(expr, cc_kw, arity_map, toks, next_d);
+            emit_expr_tokens_depth(expr, ctx, toks, next_d);
             if needs_parens {
                 toks.push(DecompiledToken::new(")", DecompiledTokenKind::Punctuation, None));
             }
         }
-        IrExpr::Call { target, args } => emit_call_tokens(target, args, cc_kw, arity_map, toks),
+        IrExpr::Call { target, args } => emit_call_tokens(target, args, ctx, toks),
         IrExpr::Ternary {
             cond,
             then_e,
             else_e,
         } => {
-            emit_expr_tokens_depth(cond, cc_kw, arity_map, toks, next_d);
+            let then_ptr = is_ptr_like_expr(then_e, &ctx.ptr_vars);
+            let else_ptr = is_ptr_like_expr(else_e, &ctx.ptr_vars);
+            let both_str = matches!(then_e.as_ref(), IrExpr::StrLit { .. })
+                && matches!(else_e.as_ref(), IrExpr::StrLit { .. });
+            let cast_branches = (then_ptr || else_ptr) && !both_str;
+            emit_expr_tokens_depth(cond, ctx, toks, next_d);
             toks.push(DecompiledToken::new(" ? ", DecompiledTokenKind::Operator, None));
-            emit_expr_tokens_depth(then_e, cc_kw, arity_map, toks, next_d);
+            if cast_branches {
+                emit_as_int_if_ptr_like(then_e, ctx, toks, next_d);
+            } else {
+                emit_expr_tokens_depth(then_e, ctx, toks, next_d);
+            }
             toks.push(DecompiledToken::new(" : ", DecompiledTokenKind::Operator, None));
-            emit_expr_tokens_depth(else_e, cc_kw, arity_map, toks, next_d);
+            if cast_branches {
+                emit_as_int_if_ptr_like(else_e, ctx, toks, next_d);
+            } else {
+                emit_expr_tokens_depth(else_e, ctx, toks, next_d);
+            }
         }
         IrExpr::HighMul {
             lhs,
@@ -1211,9 +1308,9 @@ fn emit_expr_tokens_depth(
                 None,
             ));
             toks.push(DecompiledToken::new("(", DecompiledTokenKind::Punctuation, None));
-            emit_binary_operand(lhs, cc_kw, arity_map, toks, next_d);
+            emit_as_int_if_ptr_like(lhs, ctx, toks, next_d);
             toks.push(DecompiledToken::new(", ", DecompiledTokenKind::Punctuation, None));
-            emit_binary_operand(rhs, cc_kw, arity_map, toks, next_d);
+            emit_as_int_if_ptr_like(rhs, ctx, toks, next_d);
             toks.push(DecompiledToken::new(")", DecompiledTokenKind::Punctuation, None));
         }
     }
@@ -1235,24 +1332,29 @@ fn op_precedence(op: &str) -> u8 {
     }
 }
 
-fn emit_binary_operand(
+fn emit_as_int_if_ptr_like(
     expr: &IrExpr,
-    cc_kw: &str,
-    arity_map: Option<&FxHashMap<u64, usize>>,
+    ctx: &EmitCtx<'_>,
     toks: &mut Vec<DecompiledToken>,
     depth: usize,
 ) {
-    // Cast pointer-like atoms (`Symbol`, `StrLit`, `AddrOf`) to `(__int64)` so bitwise/arithmetic
-    // ops (`^`, `&`, `|`, `<<`, `-`, `^=`) are 100% valid C under GCC/Clang!
-    if matches!(
-        expr,
-        IrExpr::Symbol { .. } | IrExpr::StrLit { .. } | IrExpr::AddrOf(_)
-    ) {
+    // Cast pointer-like expressions (`Symbol`, `StrLit`, `AddrOf`, pointer vars/casts) to `(__int64)`
+    // so assignments, stores, returns, integer args, and binary ops pass GCC 14/15 `-Wint-conversion`.
+    if is_ptr_like_expr(expr, &ctx.ptr_vars) {
+        let wrap = matches!(expr, IrExpr::Ternary { .. } | IrExpr::Binary { .. });
         toks.push(DecompiledToken::new("(", DecompiledTokenKind::Punctuation, None));
         toks.push(DecompiledToken::type_tok("__int64"));
         toks.push(DecompiledToken::new(")", DecompiledTokenKind::Punctuation, None));
+        if wrap {
+            toks.push(DecompiledToken::new("(", DecompiledTokenKind::Punctuation, None));
+        }
+        emit_expr_tokens_depth(expr, ctx, toks, depth);
+        if wrap {
+            toks.push(DecompiledToken::new(")", DecompiledTokenKind::Punctuation, None));
+        }
+    } else {
+        emit_expr_tokens_depth(expr, ctx, toks, depth);
     }
-    emit_expr_tokens_depth(expr, cc_kw, arity_map, toks, depth);
 }
 
 pub fn emit_file_header(analysis: &AnalysisResult, annotations: &ProjectAnnotations) -> String {
@@ -1294,6 +1396,13 @@ pub fn emit_file_header(analysis: &AnalysisResult, annotations: &ProjectAnnotati
          #ifndef __noreturn\n\
          #  define __noreturn\n\
          #endif\n\
+         #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n\
+         #  define __VOID_VARARGS ...\n\
+         #  define __VOID_VARARGS_CC(cc)\n\
+         #else\n\
+         #  define __VOID_VARARGS\n\
+         #  define __VOID_VARARGS_CC(cc) cc\n\
+         #endif\n\
          static inline int64_t __high_smul64(int64_t a, int64_t b) {{ return (int64_t)(((__int128)a * (__int128)b) >> 64); }}\n\
          static inline uint64_t __high_umul64(uint64_t a, uint64_t b) {{ return (uint64_t)(((unsigned __int128)a * (unsigned __int128)b) >> 64); }}\n\
          static inline int32_t __high_smul32(int32_t a, int32_t b) {{ return (int32_t)(((int64_t)a * (int64_t)b) >> 32); }}\n\
@@ -1318,13 +1427,16 @@ pub fn emit_file_header(analysis: &AnalysisResult, annotations: &ProjectAnnotati
         analysis.strings.len()
     );
 
-    // Emit user-defined structs/enums/typedefs from ProjectAnnotations::types_db
-    let user_types_hdr = annotations.types_db.export_c_header();
-    if !user_types_hdr.trim().is_empty() {
+    // Emit user-defined structs/enums/typedefs without `#pragma once` or duplicate `#include`s inside `.c`
+    if annotations.types_db.user_entries().next().is_some() {
         header.push_str("//-------------------------------------------------------------------------\n");
         header.push_str("// Local Types\n\n");
-        header.push_str(&user_types_hdr);
-        header.push('\n');
+        for entry in annotations.types_db.user_entries() {
+            if let Some(decl) = annotations.types_db.format_c_decl(&entry.name) {
+                header.push_str(&decl);
+                header.push_str("\n\n");
+            }
+        }
     }
 
     header
@@ -1369,7 +1481,7 @@ pub fn emit_declarations_and_data(
         &[],
     );
     let cc_prefix = match default_abi {
-        AbiConv::Win64 => "__fastcall ",
+        AbiConv::Win64 => "__VOID_VARARGS_CC(__fastcall) ",
         _ => "",
     };
 
@@ -1386,13 +1498,17 @@ pub fn emit_declarations_and_data(
         if !imp.name.is_empty() {
             let cname = sanitize_c_ident(&imp.name);
             if !defined_func_names.contains(&cname) && declared_names.insert(cname.clone()) {
-                decls.push_str(&format!("extern __int64 {cc_prefix}{cname}();\n"));
+                decls.push_str(&format!(
+                    "extern __int64 {cc_prefix}{cname}(__VOID_VARARGS);\n"
+                ));
             }
         }
     }
     for called in called_names {
         if !defined_func_names.contains(called) && declared_names.insert(called.clone()) {
-            decls.push_str(&format!("extern __int64 {cc_prefix}{called}();\n"));
+            decls.push_str(&format!(
+                "extern __int64 {cc_prefix}{called}(__VOID_VARARGS);\n"
+            ));
         }
     }
     if !analysis.image.imports.is_empty() || !called_names.is_empty() {
@@ -1434,11 +1550,14 @@ pub fn emit_declarations_and_data(
     }
 
     for s in &analysis.strings {
-        let lit = format_c_string_literal(&s.value);
-        data.push_str(&format!(
-            "const char aStr_{:X}[] = {}; // {} (xrefs={})\n",
-            s.va, lit, s.section, s.xref_count
-        ));
+        let sym_name = format!("aStr_{:X}", s.va);
+        if declared_names.insert(sym_name.clone()) {
+            let lit = format_c_string_literal(&s.value);
+            data.push_str(&format!(
+                "const char {sym_name}[] = {}; // {} (xrefs={})\n",
+                lit, s.section, s.xref_count
+            ));
+        }
     }
 
     if !analysis.image.init_array.is_empty() {

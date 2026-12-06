@@ -266,10 +266,13 @@ impl GitHubReleasesSource {
         let Ok(base) = Url::parse(&self.inner.opts.api_base_url) else {
             return false;
         };
-        let same_origin = target.host_str() == base.host_str() && target.port() == base.port();
-        let is_github = target
-            .host_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case("api.github.com") || h.eq_ignore_ascii_case("github.com"));
+        let same_origin = target.scheme().eq_ignore_ascii_case(base.scheme())
+            && target.host_str() == base.host_str()
+            && target.port() == base.port();
+        let is_github = target.scheme().eq_ignore_ascii_case("https")
+            && target.host_str().is_some_and(|h| {
+                h.eq_ignore_ascii_case("api.github.com") || h.eq_ignore_ascii_case("github.com")
+            });
         same_origin || is_github
     }
 

@@ -52,11 +52,11 @@ pub fn short_demangled_name(raw: &str) -> String {
 fn looks_like_rust_legacy(s: &str) -> bool {
     // Rust legacy symbols typically end with `17h<16 lowercase hex>E`
     let b = s.as_bytes();
-    if b.len() < 22 || !s.ends_with('E') {
+    if b.len() < 22 || !b.ends_with(b"E") {
         return false;
     }
-    let tail = &s[s.len() - 20..s.len() - 1];
-    tail.starts_with("17h") && tail[3..].bytes().all(|c| c.is_ascii_hexdigit())
+    let tail = &b[b.len() - 20..b.len() - 1];
+    tail.starts_with(b"17h") && tail[3..].iter().all(|c| c.is_ascii_hexdigit())
 }
 
 fn unescape_rust_legacy_segment(seg: &str) -> String {
@@ -65,42 +65,46 @@ fn unescape_rust_legacy_segment(seg: &str) -> String {
     let b = seg.as_bytes();
     while i < b.len() {
         if b[i] == b'$' {
-            if let Some(end_rel) = seg[i + 1..].find('$') {
-                let code = &seg[i + 1..i + 1 + end_rel];
-                let rep = match code {
-                    "SP" => Some("@"),
-                    "BP" => Some("*"),
-                    "RF" => Some("&"),
-                    "LT" => Some("<"),
-                    "GT" => Some(">"),
-                    "LP" => Some("("),
-                    "RP" => Some(")"),
-                    "C" => Some(","),
-                    _ if code.starts_with('u') => {
-                        if let Ok(cp) = u32::from_str_radix(&code[1..], 16) {
-                            if let Some(ch) = char::from_u32(cp) {
-                                out.push(ch);
-                                i += end_rel + 2;
-                                continue;
+            if let Some(after) = seg.get(i + 1..) {
+                if let Some(end_rel) = after.find('$') {
+                    let code = &after[..end_rel];
+                    let rep = match code {
+                        "SP" => Some("@"),
+                        "BP" => Some("*"),
+                        "RF" => Some("&"),
+                        "LT" => Some("<"),
+                        "GT" => Some(">"),
+                        "LP" => Some("("),
+                        "RP" => Some(")"),
+                        "C" => Some(","),
+                        _ if code.starts_with('u') => {
+                            if let Ok(cp) = u32::from_str_radix(&code[1..], 16) {
+                                if let Some(ch) = char::from_u32(cp) {
+                                    out.push(ch);
+                                    i += end_rel + 2;
+                                    continue;
+                                }
                             }
+                            None
                         }
-                        None
+                        _ => None,
+                    };
+                    if let Some(r) = rep {
+                        out.push_str(r);
+                        i += end_rel + 2;
+                        continue;
                     }
-                    _ => None,
-                };
-                if let Some(r) = rep {
-                    out.push_str(r);
-                    i += end_rel + 2;
-                    continue;
                 }
             }
         }
         if i + 1 < b.len() && b[i] == b'.' && b[i + 1] == b'.' {
             out.push_str("::");
             i += 2;
+        } else if let Some(ch) = seg.get(i..).and_then(|r| r.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
         } else {
-            out.push(b[i] as char);
-            i += 1;
+            break;
         }
     }
     out
@@ -117,13 +121,10 @@ fn demangle_rust_legacy(s: &str) -> Option<String> {
         if digit_end == 0 {
             return None;
         }
-        let len: usize = rest[..digit_end].parse().ok()?;
-        rest = &rest[digit_end..];
-        if rest.len() < len {
-            return None;
-        }
-        let seg = &rest[..len];
-        rest = &rest[len..];
+        let len: usize = rest.get(..digit_end)?.parse().ok()?;
+        rest = rest.get(digit_end..)?;
+        let seg = rest.get(..len)?;
+        rest = rest.get(len..)?;
         if seg.len() == 17 && seg.starts_with('h') && seg[1..].bytes().all(|c| c.is_ascii_hexdigit())
         {
             continue;
@@ -139,6 +140,9 @@ fn demangle_rust_legacy(s: &str) -> Option<String> {
 }
 
 fn demangle_rust_v0(s: &str) -> Option<String> {
+    if !s.is_ascii() {
+        return None;
+    }
     // Practical Rust v0 path extractor for crate/module/function identifiers
     let mut rest = s.strip_prefix("_R")?;
     let mut parts = Vec::new();
@@ -152,49 +156,47 @@ fn demangle_rust_v0(s: &str) -> Option<String> {
                 rest = rest.get(2..)?;
             }
             'C' | 'M' | 'X' | 'Y' | 'I' | 'v' | 't' | 'c' | 's' | 'k' => {
-                rest = &rest[1..];
+                rest = rest.get(1..)?;
             }
             '0'..='9' => {
                 let dlen = rest.bytes().take_while(|c| c.is_ascii_digit()).count();
-                let len: usize = rest[..dlen].parse().ok()?;
-                rest = &rest[dlen..];
-                if rest.starts_with('_') {
-                    rest = &rest[1..];
+                let len: usize = rest.get(..dlen)?.parse().ok()?;
+                rest = rest.get(dlen..)?;
+                if let Some(after_u) = rest.strip_prefix('_') {
+                    rest = after_u;
                 }
-                if rest.len() < len {
+                let Some(ident) = rest.get(..len) else {
                     break;
-                }
-                let ident = &rest[..len];
-                rest = &rest[len..];
+                };
+                rest = rest.get(len..).unwrap_or("");
                 if !ident.is_empty() && ident.bytes().all(|b| b.is_ascii_graphic()) {
                     parts.push(ident.to_string());
                 }
             }
             'u' => {
                 // Punycode ident: u<len>_<bytes>
-                rest = &rest[1..];
+                rest = rest.get(1..)?;
                 let dlen = rest.bytes().take_while(|c| c.is_ascii_digit()).count();
                 if dlen == 0 {
                     break;
                 }
-                let len: usize = rest[..dlen].parse().ok()?;
-                rest = &rest[dlen..];
-                if rest.starts_with('_') {
-                    rest = &rest[1..];
+                let len: usize = rest.get(..dlen)?.parse().ok()?;
+                rest = rest.get(dlen..)?;
+                if let Some(after_u) = rest.strip_prefix('_') {
+                    rest = after_u;
                 }
-                if rest.len() < len {
+                let Some(ident) = rest.get(..len) else {
                     break;
-                }
-                let ident = &rest[..len];
-                rest = &rest[len..];
+                };
+                rest = rest.get(len..).unwrap_or("");
                 parts.push(ident.to_string());
             }
             'E' => {
-                rest = &rest[1..];
+                rest = rest.get(1..)?;
             }
             _ => {
                 // Skip disambiguator / base-62 backref
-                rest = &rest[1..];
+                rest = rest.get(1..)?;
             }
         }
     }
@@ -223,7 +225,7 @@ impl<'a> ItaniumParser<'a> {
     }
 
     fn rest(&self) -> &'a str {
-        &self.src[self.pos..]
+        self.src.get(self.pos..).unwrap_or("")
     }
 
     fn peek(&self) -> Option<u8> {
@@ -253,21 +255,17 @@ impl<'a> ItaniumParser<'a> {
 
     fn parse_source_name(&mut self) -> Option<String> {
         let len = self.parse_number()?;
-        if self.pos + len > self.src.len() {
-            return None;
-        }
-        let name = self.src[self.pos..self.pos + len].to_string();
-        self.pos += len;
+        let end = self.pos.checked_add(len)?;
+        let name = self.src.get(self.pos..end)?.to_string();
+        self.pos = end;
         self.last_name = name.clone();
         Some(name)
     }
 
     fn parse_operator(&mut self) -> Option<String> {
         let r = self.rest();
-        if r.len() < 2 {
-            return None;
-        }
-        let op = match &r[..2] {
+        let two = r.get(..2)?;
+        let op = match two {
             "nw" => "operator new",
             "na" => "operator new[]",
             "dl" => "operator delete",
@@ -353,9 +351,9 @@ impl<'a> ItaniumParser<'a> {
         if self.peek() != Some(b'_') {
             return None;
         }
-        let seq = &self.src[start..self.pos];
+        let seq = self.src.get(start..self.pos)?;
         self.pos += 1;
-        let idx = usize::from_str_radix(seq, 36).ok()? + 1;
+        let idx = usize::from_str_radix(seq, 36).ok()?.checked_add(1)?;
         self.subs
             .get(idx)
             .cloned()
@@ -377,7 +375,7 @@ impl<'a> ItaniumParser<'a> {
                 while self.peek().is_some() && self.peek() != Some(b'E') {
                     self.pos += 1;
                 }
-                let val = &self.src[start..self.pos];
+                let val = self.src.get(start..self.pos)?;
                 if self.peek() == Some(b'E') {
                     self.pos += 1;
                 }
@@ -598,6 +596,9 @@ impl<'a> ItaniumParser<'a> {
 }
 
 fn demangle_itanium(rest: &str) -> Option<String> {
+    if !rest.is_ascii() {
+        return None;
+    }
     let mut p = ItaniumParser::new(rest);
 
     // Special names: vtable, typeinfo, guard variable, thunks
@@ -689,7 +690,7 @@ fn demangle_itanium(rest: &str) -> Option<String> {
 
 fn demangle_msvc(raw: &str) -> Option<String> {
     let s = raw.strip_prefix('?')?;
-    if s.is_empty() {
+    if s.is_empty() || !s.is_ascii() {
         return None;
     }
 
@@ -842,10 +843,16 @@ fn demangle_msvc(raw: &str) -> Option<String> {
     Some(full_name)
 }
 
+const MAX_MSVC_TYPE_DEPTH: usize = 64;
+
 fn parse_msvc_type(s: &str, pos: usize) -> (Option<String>, usize) {
+    parse_msvc_type_depth(s, pos, 0)
+}
+
+fn parse_msvc_type_depth(s: &str, pos: usize, depth: usize) -> (Option<String>, usize) {
     let bytes = s.as_bytes();
-    if pos >= bytes.len() {
-        return (None, pos);
+    if pos >= bytes.len() || depth >= MAX_MSVC_TYPE_DEPTH {
+        return (None, pos.min(bytes.len()));
     }
     match bytes[pos] {
         b'X' => (Some("void".into()), pos + 1),
@@ -880,7 +887,7 @@ fn parse_msvc_type(s: &str, pos: usize) -> (Option<String>, usize) {
             if matches!(bytes.get(np), Some(b'A' | b'B' | b'C' | b'D')) {
                 np += 1;
             }
-            let (inner, end) = parse_msvc_type(s, np);
+            let (inner, end) = parse_msvc_type_depth(s, np, depth + 1);
             let inner = inner.unwrap_or_else(|| "void".into());
             let suffix = if is_ref { "&" } else { "*" };
             let full = if is_const {
@@ -899,7 +906,9 @@ fn parse_msvc_type(s: &str, pos: usize) -> (Option<String>, usize) {
                 while np < bytes.len() && bytes[np] != b'@' {
                     np += 1;
                 }
-                parts.push(s[st..np].to_string());
+                if let Some(part) = s.get(st..np) {
+                    parts.push(part.to_string());
+                }
                 if bytes.get(np) == Some(&b'@') {
                     np += 1;
                 }

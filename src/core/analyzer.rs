@@ -625,7 +625,8 @@ pub fn analyze_binary(
 
     // Build IDA-style binary navigation band
     let nav_band = build_nav_band(&image, &functions, &strings);
-    let default_types = TypeDb::with_standard_types(image.is_64bit);
+    let is_windows_llp64 = matches!(image.format, BinaryFormat::Pe64 | BinaryFormat::Pe32);
+    let default_types = TypeDb::with_standard_types_for_target(image.is_64bit, is_windows_llp64);
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
     log(
@@ -707,7 +708,63 @@ pub fn reanalyze_after_patches(
             continue;
         };
         let size = analysis.functions[idx].size;
-        let (insns, cfg, meta, _xrefs, callees, string_refs, stack_frame, cc, is_thunk, thunk_target) =
+        let old_end_va = analysis.functions[idx].end_va;
+        let old_callees = std::mem::take(&mut analysis.functions[idx].callees);
+        let old_string_refs = std::mem::take(&mut analysis.functions[idx].string_refs);
+
+        // Remove stale caller back-edges from this function
+        for old_callee in &old_callees {
+            if let Some(&cidx) = analysis.func_index_by_va.get(old_callee) {
+                analysis.functions[cidx].callers.retain(|&c| c != func_va);
+            }
+        }
+
+        // Purge stale outgoing xrefs (from both `xrefs_from` and `xrefs_to`) and adjust string xref counts
+        let mut dirty_to_vas: FxHashSet<u64> = FxHashSet::default();
+        dirty_to_vas.extend(old_callees.iter().copied());
+        dirty_to_vas.extend(old_string_refs.iter().copied());
+        if let Some(old_insns) = analysis.disasm_by_func.get(&func_va) {
+            for insn in old_insns {
+                if let Some(bt) = insn.branch_target {
+                    dirty_to_vas.insert(bt);
+                }
+                if let Some(mr) = insn.mem_ref {
+                    dirty_to_vas.insert(mr);
+                }
+                if let Some(removed_from) = analysis.xrefs_from.remove(&insn.va) {
+                    for xr in removed_from {
+                        dirty_to_vas.insert(xr.to_va);
+                    }
+                }
+            }
+        }
+        for to_va in dirty_to_vas {
+            let remove_key = if let Some(list) = analysis.xrefs_to.get_mut(&to_va) {
+                let mut removed_str_refs = 0usize;
+                list.retain(|xr| {
+                    let drop_it = xr.from_va >= func_va && xr.from_va < old_end_va;
+                    if drop_it && xr.kind == XrefKind::StringRef {
+                        removed_str_refs += 1;
+                    }
+                    !drop_it
+                });
+                if removed_str_refs > 0 {
+                    if let Some(&s_idx) = analysis.string_by_va.get(&to_va) {
+                        if let Some(s) = analysis.strings.get_mut(s_idx) {
+                            s.xref_count = s.xref_count.saturating_sub(removed_str_refs);
+                        }
+                    }
+                }
+                list.is_empty()
+            } else {
+                false
+            };
+            if remove_key {
+                analysis.xrefs_to.remove(&to_va);
+            }
+        }
+
+        let (insns, cfg, meta, new_xrefs, callees, string_refs, stack_frame, cc, is_thunk, thunk_target) =
             analyze_single_function(
                 &patched_img,
                 func_va,
@@ -718,6 +775,34 @@ pub fn reanalyze_after_patches(
                 &analysis.string_by_va,
                 &analysis.strings,
             );
+
+        for xr in new_xrefs {
+            if xr.kind == XrefKind::StringRef {
+                if let Some(&s_idx) = analysis.string_by_va.get(&xr.to_va) {
+                    if let Some(s) = analysis.strings.get_mut(s_idx) {
+                        s.xref_count = s.xref_count.saturating_add(1);
+                    }
+                }
+            }
+            analysis
+                .xrefs_to
+                .entry(xr.to_va)
+                .or_default()
+                .push(xr.clone());
+            analysis
+                .xrefs_from
+                .entry(xr.from_va)
+                .or_default()
+                .push(xr);
+        }
+        for &callee in &callees {
+            if let Some(&cidx) = analysis.func_index_by_va.get(&callee) {
+                if !analysis.functions[cidx].callers.contains(&func_va) {
+                    analysis.functions[cidx].callers.push(func_va);
+                }
+            }
+        }
+
         analysis.functions[idx].insn_count = insns.len();
         analysis.functions[idx].block_count = cfg.blocks.len();
         analysis.functions[idx].cyclomatic_complexity = cfg.cyclomatic_complexity;
@@ -2428,19 +2513,80 @@ fn parse_a64_ldr_imm(operands: &str) -> Option<(usize, i64)> {
     Some((base, imm))
 }
 
-pub fn parse_aob_pattern(pattern: &str) -> Result<Vec<Option<u8>>> {
-    let mut bytes = Vec::new();
-    for tok in pattern.split_whitespace() {
-        if tok == "?" || tok == "??" {
-            bytes.push(None);
+/// Hard cap on AOB matches returned by [`scan_aob`] to prevent OOM on broad patterns (e.g. `??` / `00`).
+pub const MAX_AOB_MATCHES: usize = 100_000;
+
+fn parse_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_aob_byte_pair(hi: u8, lo: u8, tok: &str) -> Result<(u8, u8)> {
+    let (hv, hm) = if hi == b'?' {
+        (0u8, 0x00u8)
+    } else if let Some(n) = parse_hex_nibble(hi) {
+        (n << 4, 0xF0u8)
+    } else {
+        bail!("invalid AOB hex token: '{tok}'");
+    };
+    let (lv, lm) = if lo == b'?' {
+        (0u8, 0x00u8)
+    } else if let Some(n) = parse_hex_nibble(lo) {
+        (n, 0x0Fu8)
+    } else {
+        bail!("invalid AOB hex token: '{tok}'");
+    };
+    Ok((hv | lv, hm | lm))
+}
+
+/// Parses an AOB byte pattern into `(value, mask)` pairs supporting `0x`-prefixes,
+/// unspaced hex strings (`FD7B??A9`), full wildcards (`?`, `??`), and single-nibble wildcards (`4?`, `?F`).
+pub fn parse_aob_pattern_masked(pattern: &str) -> Result<Vec<(u8, u8)>> {
+    let mut out = Vec::new();
+    for raw_tok in pattern.split_whitespace() {
+        let tok = raw_tok
+            .strip_prefix("0x")
+            .or_else(|| raw_tok.strip_prefix("0X"))
+            .unwrap_or(raw_tok);
+        if tok.is_empty() {
+            bail!("invalid AOB hex token: '{raw_tok}'");
+        }
+        let tb = tok.as_bytes();
+        if tb.len() == 1 {
+            if tb[0] == b'?' {
+                out.push((0x00, 0x00));
+            } else if let Some(n) = parse_hex_nibble(tb[0]) {
+                out.push((n, 0xFF));
+            } else {
+                bail!("invalid AOB hex token: '{raw_tok}'");
+            }
+        } else if tb.len() % 2 == 0 {
+            for pair in tb.chunks_exact(2) {
+                out.push(parse_aob_byte_pair(pair[0], pair[1], raw_tok)?);
+            }
         } else {
-            let b = u8::from_str_radix(tok, 16)
-                .map_err(|_| anyhow::anyhow!("invalid AOB hex token: '{tok}'"))?;
-            bytes.push(Some(b));
+            bail!("invalid AOB hex token (odd hex digit count): '{raw_tok}'");
         }
     }
-    if bytes.is_empty() {
+    if out.is_empty() {
         bail!("empty AOB pattern");
+    }
+    Ok(out)
+}
+
+pub fn parse_aob_pattern(pattern: &str) -> Result<Vec<Option<u8>>> {
+    let masked = parse_aob_pattern_masked(pattern)?;
+    let mut bytes = Vec::with_capacity(masked.len());
+    for (val, mask) in masked {
+        match mask {
+            0x00 => bytes.push(None),
+            0xFF => bytes.push(Some(val)),
+            _ => bail!("single-nibble wildcard requires parse_aob_pattern_masked / scan_aob"),
+        }
     }
     Ok(bytes)
 }
@@ -2450,7 +2596,9 @@ pub fn scan_aob(
     analysis: Option<&AnalysisResult>,
     pattern: &str,
 ) -> Result<Vec<AobMatch>> {
-    let pat = parse_aob_pattern(pattern)?;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pat = parse_aob_pattern_masked(pattern)?;
     let plen = pat.len();
     let data = &image.data;
     if data.len() < plen {
@@ -2459,41 +2607,51 @@ pub fn scan_aob(
 
     let chunk_size = 256 * 1024;
     let num_chunks = data.len().div_ceil(chunk_size);
+    let found_total = AtomicUsize::new(0);
 
     let mut matches: Vec<AobMatch> = (0..num_chunks)
         .into_par_iter()
         .flat_map(|c_idx| {
+            if found_total.load(Ordering::Relaxed) >= MAX_AOB_MATCHES {
+                return Vec::new();
+            }
             let start = c_idx * chunk_size;
             let end = ((c_idx + 1) * chunk_size + plen - 1).min(data.len());
             let limit = ((c_idx + 1) * chunk_size).min(data.len().saturating_sub(plen - 1));
             let mut local = Vec::new();
-            let first = pat[0];
+            let (v0, m0) = pat[0];
             for pos in start..limit {
+                if local.len() & 0xFF == 0
+                    && found_total.load(Ordering::Relaxed) >= MAX_AOB_MATCHES
+                {
+                    break;
+                }
                 let Some(window) = data.get(pos..pos + plen) else {
                     break;
                 };
-                if let Some(b0) = first {
-                    if window[0] != b0 {
-                        continue;
-                    }
+                if (window[0] & m0) != v0 {
+                    continue;
                 }
                 let mut ok = true;
-                for (k, &p) in pat.iter().enumerate().skip(1) {
-                    if let Some(b) = p {
-                        if window[k] != b {
-                            ok = false;
-                            break;
-                        }
+                for (k, &(val, mask)) in pat.iter().enumerate().skip(1) {
+                    if (window[k] & mask) != val {
+                        ok = false;
+                        break;
                     }
                 }
                 if ok && pos + plen <= end {
-                    let va = image.offset_to_va(pos).unwrap_or(pos as u64);
+                    let prev = found_total.fetch_add(1, Ordering::Relaxed);
+                    if prev >= MAX_AOB_MATCHES {
+                        break;
+                    }
+                    let mapped_va = image.offset_to_va(pos);
+                    let va = mapped_va.unwrap_or(0);
                     let section = image
                         .section_at_offset(pos)
                         .map(|s| s.name.clone())
                         .unwrap_or_else(|| "<raw>".to_string());
-                    let function_va = analysis
-                        .and_then(|a| a.function_at(va))
+                    let function_va = mapped_va
+                        .and_then(|mva| analysis.and_then(|a| a.function_at(mva)))
                         .map(|f| f.va);
                     local.push(AobMatch {
                         va,
@@ -2509,6 +2667,7 @@ pub fn scan_aob(
         .collect();
 
     matches.sort_by_key(|m| m.file_offset);
+    matches.truncate(MAX_AOB_MATCHES);
     Ok(matches)
 }
 
@@ -2754,5 +2913,207 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_backend_regression_fixes() {
+        use crate::core::project::{export_ghidra_python, export_ida_idc, export_patched_binary};
+        use crate::core::types::ProjectAnnotations;
+        use crate::core::types_db::parse_function_prototype;
+        use crate::decompiler::sanitize_c_ident;
+
+        // 1. C23 keywords sanitized
+        for kw in ["bool", "true", "false", "nullptr", "constexpr", "typeof", "_Atomic", "_BitInt"] {
+            assert_eq!(sanitize_c_ident(kw), format!("fn_{kw}"));
+        }
+
+        // 2. types_db: array decl formatting, Win64 LLP64 long, malformed braces, typedef cycle,
+        //    i64::MIN literal, UTF-8 comments, paren-aware fn-ptr prototype, tab typedef
+        let mut db_win = TypeDb::with_standard_types_for_target(true, true);
+        assert_eq!(db_win.size_of("long"), Some(4));
+        assert_eq!(db_win.size_of("unsigned long"), Some(4));
+        let guid_decl = db_win.format_c_decl("GUID").expect("GUID decl");
+        assert!(guid_decl.contains("uint8_t Data4[8];"), "bad GUID decl:\n{guid_decl}");
+        assert!(!guid_decl.contains("uint8_t[8] Data4"), "invalid C array syntax:\n{guid_decl}");
+        assert!(db_win.parse_and_add_c_decl("struct Broken } {").is_err());
+        assert!(db_win.parse_and_add_c_decl("enum BrokenE } {").is_err());
+        db_win.parse_and_add_c_decl("typedef\tB\tA;").expect("tab typedef A");
+        db_win.parse_and_add_c_decl("typedef A B;").expect("typedef B");
+        assert!(db_win.field_at_offset("A", 0).is_none());
+        db_win
+            .parse_and_add_c_decl("/* café comment */\nenum Edge { NEG_MIN = -9223372036854775808 };")
+            .expect("i64::MIN enum + utf8 comment");
+        let proto = parse_function_prototype("int register_cb(void *ctx, int (*cb)(int, void*), size_t n)")
+            .expect("fn-ptr prototype");
+        assert_eq!(proto.params.len(), 3, "params={:?}", proto.params);
+
+        // 3. demangle: non-ASCII safety, checked arithmetic, MSVC recursion cap
+        for bad in [
+            "_ZNéééé17h0123456789abcdefE",
+            "_ZN99999999999999999999999fooE",
+            "_RNCééé",
+            "_Z99999999999999999999foo",
+            "_Z1aSzzzzzzzzzzzzzzz_i",
+            &format!("?f@@YAX{}H@Z", "P".repeat(2000)),
+        ] {
+            let _ = demangle_symbol(bad);
+        }
+
+        // 4. AOB nibble wildcards, 0x-prefix, unspaced hex
+        let masked = parse_aob_pattern_masked("2D E9 F0 4? ?F 0xAA FD7B??A9").expect("masked AOB");
+        assert_eq!(
+            masked,
+            vec![
+                (0x2D, 0xFF),
+                (0xE9, 0xFF),
+                (0xF0, 0xFF),
+                (0x40, 0xF0),
+                (0x0F, 0x0F),
+                (0xAA, 0xFF),
+                (0xFD, 0xFF),
+                (0x7B, 0xFF),
+                (0x00, 0x00),
+                (0xA9, 0xFF),
+            ]
+        );
+        let raw_img = Arc::new(load_raw_bytes(
+            "nibble.bin",
+            vec![0x2D, 0xE9, 0xF0, 0x4F, 0x2D, 0xE9, 0xF0, 0x5F],
+            Architecture::Arm32,
+            0x1000,
+        ));
+        let nib_hits = scan_aob(&raw_img, None, "2D E9 F0 4?").expect("nibble scan");
+        assert_eq!(nib_hits.len(), 1);
+        assert_eq!(nib_hits[0].file_offset, 0);
+
+        // 5. search_immediate exact token match (0x1 must NOT match 0x10) + UTF-16LE non-ASCII
+        let code = vec![
+            0xB8, 0x10, 0x00, 0x00, 0x00, // mov eax, 0x10
+            0xBB, 0x01, 0x00, 0x00, 0x00, // mov ebx, 0x1
+            0xC3, // ret
+        ];
+        let simg = Arc::new(load_raw_bytes("imm.bin", code, Architecture::X86_64, 0x1000));
+        let sres = analyze_binary(simg, None).expect("analyze imm");
+        let hits_1 = search_immediate(&sres, 1, 50);
+        assert_eq!(hits_1.len(), 1, "hits_1={hits_1:?}");
+        assert_eq!(hits_1[0].va, 0x1005);
+        let mut utf16_blob: Vec<u8> = vec![0x00, 0x00];
+        for cu in "Café".encode_utf16() {
+            utf16_blob.extend_from_slice(&cu.to_le_bytes());
+        }
+        let uimg = load_raw_bytes("u16.bin", utf16_blob, Architecture::X86_64, 0x2000);
+        let u_hits = search_text(&uimg, None, "café", false, 10);
+        assert_eq!(u_hits.len(), 1, "u_hits={u_hits:?}");
+        assert_eq!(u_hits[0].file_offset, 2);
+
+        // 6. x64 SigMaker with ConstantOffsets: `cmp byte ptr [rip+0x1234], 0x7; ret; nop..`
+        let sig_code = vec![
+            0x80, 0x3D, 0x34, 0x12, 0x00, 0x00, 0x07, // cmp byte ptr [rip+0x1234], 7
+            0xB8, 0x42, 0x00, 0x00, 0x00, // mov eax, 0x42
+            0xC3, // ret
+        ];
+        let gimg = Arc::new(load_raw_bytes("sig.bin", sig_code, Architecture::X86_64, 0x4000));
+        let gres = analyze_binary(gimg.clone(), None).expect("analyze sig");
+        let sig = generate_signature(&gimg, &gres, 0x4000, 16).expect("gen sig");
+        assert!(
+            sig.pattern.starts_with("80 3D ?? ?? ?? ?? 07"),
+            "expected disp32 wildcarded and imm8 07 preserved, got: {}",
+            sig.pattern
+        );
+
+        // 7. reanalyze_after_patches updates xrefs_to, xrefs_from, and callers
+        // 0x1000: call 0x1008 (e8 03 00 00 00); ret (c3); nop; nop
+        // 0x1008: xor eax, eax (31 c0); ret (c3)
+        let pcode = vec![
+            0xE8, 0x03, 0x00, 0x00, 0x00, 0xC3, 0x90, 0x90, 0x31, 0xC0, 0xC3,
+        ];
+        let pimg = Arc::new(load_raw_bytes("patch.bin", pcode, Architecture::X86_64, 0x1000));
+        let mut pres = analyze_binary(pimg, None).expect("analyze patch");
+        assert!(
+            pres.xrefs_to.get(&0x1008).is_some_and(|v| !v.is_empty()),
+            "expected initial call xref to 0x1008"
+        );
+        let nop_patch = BytePatch {
+            va: 0x1000,
+            original: vec![0xE8, 0x03, 0x00, 0x00, 0x00],
+            patched: vec![0x90, 0x90, 0x90, 0x90, 0x90],
+            note: Some("nop call".into()),
+        };
+        reanalyze_after_patches(&mut pres, &[nop_patch]).expect("reanalyze patch");
+        assert!(
+            pres.xrefs_to.get(&0x1008).is_none_or(|v| v.is_empty()),
+            "stale xref to 0x1008 remained after nop patch: {:?}",
+            pres.xrefs_to.get(&0x1008)
+        );
+        if let Some(callee) = pres.function_at(0x1008) {
+            assert!(!callee.callers.contains(&0x1000), "stale caller remained");
+        }
+
+        // 8. IDC / Ghidra script escaping (\r, \t) + SourceType.ANALYSIS for non-import
+        let tmp = std::env::temp_dir();
+        let idc_path = tmp.join("void_reverse_reg_test.idc");
+        let py_path = tmp.join("void_reverse_reg_test.py");
+        let mut ann = ProjectAnnotations::default();
+        ann.comments.insert(0x1000, "line1\r\n\t\"quoted\"".into());
+        export_ida_idc(&pres, &ann, &idc_path).expect("export idc");
+        export_ghidra_python(&pres, &ann, &py_path).expect("export ghidra");
+        let idc_txt = std::fs::read_to_string(&idc_path).expect("read idc");
+        let py_txt = std::fs::read_to_string(&py_path).expect("read py");
+        assert!(idc_txt.contains(r#"line1\r\n\t\"quoted\""#), "idc={idc_txt}");
+        assert!(py_txt.contains(r#"line1\r\n\t\"quoted\""#), "py={py_txt}");
+        assert!(!py_txt.contains("SourceType.IMPORTED"), "non-import tagged IMPORTED:\n{py_txt}");
+        let _ = std::fs::remove_file(&idc_path);
+        let _ = std::fs::remove_file(&py_path);
+
+        // 9. Atomic export_patched_binary + .bak when overwriting live source file
+        let live_bin = tmp.join("void_reverse_live_bak_test.bin");
+        let bak_bin = tmp.join("void_reverse_live_bak_test.bin.bak");
+        let _ = std::fs::remove_file(&bak_bin);
+        std::fs::write(&live_bin, [0x90u8, 0x90, 0xC3]).expect("write live bin");
+        let mut limg = load_raw_bytes("live.bin", vec![0x90, 0x90, 0xC3], Architecture::X86_64, 0x1000);
+        limg.path = live_bin.display().to_string();
+        export_patched_binary(
+            &limg,
+            &[BytePatch {
+                va: 0x1000,
+                original: vec![0x90],
+                patched: vec![0xCC],
+                note: None,
+            }],
+            &live_bin,
+        )
+        .expect("export patched live");
+        assert_eq!(std::fs::read(&live_bin).unwrap(), vec![0xCC, 0x90, 0xC3]);
+        assert_eq!(std::fs::read(&bak_bin).unwrap(), vec![0x90, 0x90, 0xC3]);
+        let _ = std::fs::remove_file(&live_bin);
+        let _ = std::fs::remove_file(&bak_bin);
+
+        // 10. Big-endian read_ptr
+        let mut be_img = load_raw_bytes(
+            "be.bin",
+            vec![0x12, 0x34, 0x56, 0x78],
+            Architecture::Arm32,
+            0x1000,
+        );
+        be_img.little_endian = false;
+        assert_eq!(be_img.read_ptr(0x1000), Some(0x1234_5678));
+
+        // 11. ARM32 register range stack_delta (`push {r4-r7, lr}` = -20) & truncated Thumb-2 no panic
+        // ARM32 `push {r4-r7, lr}` = 0xE92D40F0 (LE: F0 40 2D E9)
+        let arm_push = [0xF0, 0x40, 0x2D, 0xE9];
+        let a_insns = disassemble_range(&Architecture::Arm32, &arm_push, 0x8000, None);
+        assert_eq!(a_insns.len(), 1);
+        assert_eq!(a_insns[0].stack_delta, -20, "insn={:?}", a_insns[0]);
+        // Truncated Thumb-2 prefix (0xF000 with only 2 bytes left, VA odd for Thumb mode)
+        let trunc_thumb = [0x00, 0xF0];
+        let _ = disassemble_range(&Architecture::Arm32, &trunc_thumb, 0x8001, None);
+        // Thumb-1 unconditional B +0x10 at 0x8000 (va=0x8000, pc=0x8004, imm11=8 -> 0xE008 -> LE: 08 E0)
+        let thumb_b = [0x08, 0xE0];
+        let tb_insns = disassemble_range(&Architecture::Arm32, &thumb_b, 0x8001, None);
+        assert_eq!(tb_insns[0].branch_target, Some(0x8014), "tb={:?}", tb_insns[0]);
+        // Thumb-1 LDR r0, [pc, #8] at 0x8000 (0x4802 -> LE: 02 48, aligned pc=0x8004 -> 0x800C)
+        let thumb_ldr = [0x02, 0x48];
+        let tl_insns = disassemble_range(&Architecture::Arm32, &thumb_ldr, 0x8001, None);
+        assert_eq!(tl_insns[0].mem_ref, Some(0x800C), "tl={:?}", tl_insns[0]);
     }
 }

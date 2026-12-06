@@ -44,11 +44,15 @@ fn main() {
     if src_pkg.exists() {
         fs::copy(&src_pkg, &dst_pkg).expect("failed to copy payload/bundle.vpkg to OUT_DIR");
     } else {
-        let stub_manifest = br#"{"version":"0.1.0","app_name":"Void-Reverse","total_uncompressed":0,"files":[]}"#;
-        let mut stub = Vec::with_capacity(12 + stub_manifest.len());
+        let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+        let stub_manifest = format!(
+            r#"{{"version":"{pkg_ver}","app_name":"Void-Reverse","total_uncompressed":0,"files":[]}}"#
+        );
+        let stub_bytes = stub_manifest.as_bytes();
+        let mut stub = Vec::with_capacity(12 + stub_bytes.len());
         stub.extend_from_slice(b"VREVPKG1");
-        stub.extend_from_slice(&(stub_manifest.len() as u32).to_le_bytes());
-        stub.extend_from_slice(stub_manifest);
+        stub.extend_from_slice(&(stub_bytes.len() as u32).to_le_bytes());
+        stub.extend_from_slice(stub_bytes);
         fs::write(&dst_pkg, stub).expect("failed to write placeholder bundle.vpkg");
     }
 

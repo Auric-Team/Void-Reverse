@@ -1,19 +1,59 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use gpui::{
-    Bounds, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, PathBuilder,
-    Styled, canvas, div, fill, point, px, size,
+    Bounds, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent,
+    ParentElement, PathBuilder, StatefulInteractiveElement, Styled, canvas, div, fill, point,
+    prelude::*, px, size,
 };
 
 use crate::ui::state::NavBandKind;
-use crate::ui::theme::{self, c};
+use crate::ui::theme::{self, c, ca};
 use crate::ui::workspace::VoidWorkspace;
 
-pub const NAV_BAND_HEIGHT: f32 = 16.0;
+pub const NAV_BAND_HEIGHT: f32 = 18.0;
+const READOUT_WIDTH_PX: f32 = 196.0;
+
+// Measured track bounds in window-space logical pixels (updated every canvas paint).
+static NAV_TRACK_LEFT_BITS: AtomicU32 = AtomicU32::new(0);
+static NAV_TRACK_TOP_BITS: AtomicU32 = AtomicU32::new(0);
+static NAV_TRACK_WIDTH_BITS: AtomicU32 = AtomicU32::new(0);
+static NAV_TRACK_HEIGHT_BITS: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+fn store_track_bounds(left: f32, top: f32, width: f32, height: f32) {
+    NAV_TRACK_LEFT_BITS.store(left.to_bits(), Ordering::Relaxed);
+    NAV_TRACK_TOP_BITS.store(top.to_bits(), Ordering::Relaxed);
+    NAV_TRACK_WIDTH_BITS.store(width.to_bits(), Ordering::Relaxed);
+    NAV_TRACK_HEIGHT_BITS.store(height.to_bits(), Ordering::Relaxed);
+}
+
+#[inline]
+fn load_track_bounds() -> Option<(f32, f32, f32, f32)> {
+    let left = f32::from_bits(NAV_TRACK_LEFT_BITS.load(Ordering::Relaxed));
+    let top = f32::from_bits(NAV_TRACK_TOP_BITS.load(Ordering::Relaxed));
+    let width = f32::from_bits(NAV_TRACK_WIDTH_BITS.load(Ordering::Relaxed));
+    let height = f32::from_bits(NAV_TRACK_HEIGHT_BITS.load(Ordering::Relaxed));
+    (width > 2.0
+        && height > 2.0
+        && left.is_finite()
+        && top.is_finite()
+        && width.is_finite()
+        && height.is_finite())
+    .then_some((left, top, width, height))
+}
+
+#[inline]
+fn x_to_va(x: f32, left: f32, width: f32, min_va: u64, max_va: u64) -> u64 {
+    let frac = ((x - left) / width).clamp(0.0, 1.0) as f64;
+    let span = max_va.saturating_sub(min_va) as f64;
+    min_va.saturating_add((span * frac).round() as u64)
+}
 
 /// IDA Pro-style interactive full-image Binary Navigation Band.
 ///
 /// Renders color-coded segments spanning `[nav_band_min_va .. nav_band_max_va]`
 /// (regular functions, exported functions, PLT/import thunks, strings, data, unexplored)
-/// with a crisp gold cursor needle and click-to-jump navigation.
+/// with a crisp cursor needle, measured click-to-jump navigation, and live hover readout.
 pub fn render_nav_band(
     ws: &VoidWorkspace,
     cx: &mut Context<VoidWorkspace>,
@@ -25,7 +65,27 @@ pub fn render_nav_band(
     let cur_va = ws.state.current_va;
     let has_data = !buckets.is_empty() && max_va > min_va;
     let hover_info = ws.state.nav_band_hover.clone();
+    let hover_va = hover_info.as_ref().map(|(va, _)| *va);
     let entity = cx.entity().clone();
+
+    let readout_text = if let Some((hva, ref sec)) = hover_info {
+        let va_s = theme::format_va(hva, true);
+        let combined = if sec.is_empty() {
+            va_s
+        } else {
+            format!("{va_s} {sec}")
+        };
+        theme::truncate_ellipsis(&combined, 29)
+    } else if has_data {
+        let range = format!(
+            "{}..{}",
+            theme::format_va(min_va, false),
+            theme::format_va(max_va, false)
+        );
+        theme::truncate_ellipsis(&range, 29)
+    } else {
+        "No image".to_string()
+    };
 
     div()
         .id("void-nav-band")
@@ -48,8 +108,9 @@ pub fn render_nav_band(
                 .border_color(c(t.border_subtle))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
-                .font_family(theme::FONT_MONO)
+                .gap(px(7.0))
+                .font_family(theme::FONT_UI)
+                .font_weight(FontWeight::MEDIUM)
                 .text_size(px(9.0))
                 .text_color(c(t.text_muted))
                 .child(legend_dot(t.nav_func, "FN"))
@@ -58,7 +119,7 @@ pub fn render_nav_band(
                 .child(legend_dot(t.nav_string, "STR"))
                 .child(legend_dot(t.nav_data, "DAT")),
         )
-        // Interactive address band canvas
+        // Interactive address band canvas with real measured bounds
         .child(
             div()
                 .id("void-nav-band-track")
@@ -66,23 +127,19 @@ pub fn render_nav_band(
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .cursor_pointer()
+                .when(has_data, |d| d.cursor_pointer())
                 .on_mouse_down(MouseButton::Left, {
                     let e = entity.clone();
-                    move |ev, window, cx| {
+                    move |ev, _window, cx| {
                         if !has_data {
                             return;
                         }
-                        // Compute proportional VA using viewport width minus legend/readout widths
-                        let vw: f32 = window.viewport_size().width.into();
-                        let track_left = 178.0_f32;
-                        let track_right = (vw - 140.0).max(track_left + 40.0);
+                        let Some((left, _top, width, _height)) = load_track_bounds() else {
+                            return;
+                        };
                         let click_x: f32 = ev.position.x.into();
-                        let frac = ((click_x - track_left) / (track_right - track_left))
-                            .clamp(0.0, 1.0) as f64;
-                        let target_va = min_va + ((max_va - min_va) as f64 * frac) as u64;
+                        let target_va = x_to_va(click_x, left, width, min_va, max_va);
                         e.update(cx, |this, cx| {
-                            // Snap to nearest function if inside or very close
                             let snap = this
                                 .state
                                 .analysis
@@ -93,6 +150,60 @@ pub fn render_nav_band(
                         });
                     }
                 })
+                .on_mouse_move({
+                    let e = entity.clone();
+                    move |ev: &MouseMoveEvent, _window, cx| {
+                        if !has_data {
+                            return;
+                        }
+                        let Some((left, top, width, height)) = load_track_bounds() else {
+                            return;
+                        };
+                        let mx: f32 = ev.position.x.into();
+                        let my: f32 = ev.position.y.into();
+                        if mx < left || mx > left + width || my < top || my > top + height {
+                            e.update(cx, |this, cx| {
+                                if this.state.nav_band_hover.take().is_some() {
+                                    cx.notify();
+                                }
+                            });
+                            return;
+                        }
+                        let target_va = x_to_va(mx, left, width, min_va, max_va);
+                        e.update(cx, |this, cx| {
+                            let sec = this
+                                .state
+                                .analysis
+                                .as_ref()
+                                .and_then(|a| a.image.section_at_va(target_va))
+                                .map(|s| s.name.clone())
+                                .unwrap_or_else(|| "unmapped".to_string());
+                            let unchanged = this
+                                .state
+                                .nav_band_hover
+                                .as_ref()
+                                .is_some_and(|(old_va, old_sec)| {
+                                    *old_va == target_va && *old_sec == sec
+                                });
+                            if !unchanged {
+                                this.state.nav_band_hover = Some((target_va, sec));
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .on_hover({
+                    let e = entity.clone();
+                    move |hovered, _window, cx| {
+                        if !*hovered {
+                            e.update(cx, |this, cx| {
+                                if this.state.nav_band_hover.take().is_some() {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }
+                })
                 .child(
                     canvas(
                         |_bounds, _window, _cx| (),
@@ -101,10 +212,14 @@ pub fn render_nav_band(
                             let by: f32 = bounds.origin.y.into();
                             let bw: f32 = bounds.size.width.into();
                             let bh: f32 = bounds.size.height.into();
+                            store_track_bounds(bx, by, bw, bh);
 
                             if !has_data || bw <= 2.0 {
                                 window.paint_quad(fill(
-                                    Bounds::new(point(px(bx), px(by)), size(px(bw), px(bh))),
+                                    Bounds::new(
+                                        point(px(bx), px(by + 3.0)),
+                                        size(px(bw.max(0.0)), px((bh - 6.0).max(2.0))),
+                                    ),
                                     c(t.nav_unexplored),
                                 ));
                                 return;
@@ -125,16 +240,31 @@ pub fn render_nav_band(
                                 let w = (step + 0.6).max(1.0);
                                 window.paint_quad(fill(
                                     Bounds::new(
-                                        point(px(x0), px(by + 2.0)),
-                                        size(px(w), px((bh - 4.0).max(2.0))),
+                                        point(px(x0), px(by + 2.5)),
+                                        size(px(w), px((bh - 5.0).max(2.0))),
                                     ),
                                     c(col),
                                 ));
                             }
 
+                            let span = max_va.saturating_sub(min_va).max(1) as f64;
+
+                            // Subtle hover indicator hairline
+                            if let Some(hva) = hover_va
+                                && hva >= min_va
+                                && hva <= max_va
+                            {
+                                let hfrac = (hva - min_va) as f64 / span;
+                                let hx = bx + (bw as f64 * hfrac) as f32;
+                                window.paint_quad(fill(
+                                    Bounds::new(point(px(hx - 0.5), px(by)), size(px(1.0), px(bh))),
+                                    ca(t.text_primary, 0xB8),
+                                ));
+                            }
+
                             // Current VA needle
                             if cur_va >= min_va && cur_va <= max_va {
-                                let frac = (cur_va - min_va) as f64 / (max_va - min_va).max(1) as f64;
+                                let frac = (cur_va - min_va) as f64 / span;
                                 let cx_pos = bx + (bw as f64 * frac) as f32;
                                 window.paint_quad(fill(
                                     Bounds::new(
@@ -158,11 +288,11 @@ pub fn render_nav_band(
                     .size_full(),
                 ),
         )
-        // Right VA range / cursor readout
+        // Right VA range / live hover readout
         .child(
             div()
                 .flex_shrink_0()
-                .w(px(140.0))
+                .w(px(READOUT_WIDTH_PX))
                 .h_full()
                 .px(px(8.0))
                 .bg(c(t.bg_surface))
@@ -173,16 +303,14 @@ pub fn render_nav_band(
                 .justify_end()
                 .font_family(theme::FONT_MONO)
                 .text_size(px(9.5))
-                .text_color(c(t.text_muted))
+                .text_color(if hover_info.is_some() {
+                    c(t.text_primary)
+                } else {
+                    c(t.text_muted)
+                })
                 .whitespace_nowrap()
                 .overflow_hidden()
-                .child(if let Some((hva, sec)) = hover_info {
-                    format!("0x{hva:X} {sec}")
-                } else if has_data {
-                    format!("{min_va:06X}..{max_va:06X}")
-                } else {
-                    "NO IMAGE".to_string()
-                }),
+                .child(readout_text),
         )
 }
 
@@ -192,6 +320,12 @@ fn legend_dot(col: u32, label: &'static str) -> impl IntoElement {
         .flex()
         .items_center()
         .gap(px(3.0))
-        .child(div().w(px(5.0)).h(px(5.0)).bg(c(col)))
+        .child(
+            div()
+                .w(px(5.5))
+                .h(px(5.5))
+                .rounded(px(1.5))
+                .bg(c(col)),
+        )
         .child(div().text_color(c(t.text_muted)).child(label))
 }

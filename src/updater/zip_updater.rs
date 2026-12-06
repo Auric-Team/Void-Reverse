@@ -206,7 +206,14 @@ where
         "Verifying SHA-256 integrity...",
     ));
 
-    let actual_sha256 = compute_file_sha256(&partial_path)?;
+    let actual_sha256 = match compute_file_sha256(&partial_path) {
+        Ok(hash) => hash,
+        Err(err) => {
+            let _ = fs::remove_file(&partial_path);
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+    };
     if let Some(expected) = expected_sha256 {
         let normalized_expected = expected.trim().to_ascii_lowercase();
         if !actual_sha256.eq_ignore_ascii_case(&normalized_expected) {
@@ -220,7 +227,11 @@ where
         }
     }
 
-    fs::rename(&partial_path, &zip_path)?;
+    if let Err(err) = fs::rename(&partial_path, &zip_path) {
+        let _ = fs::remove_file(&partial_path);
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err.into());
+    }
 
     on_progress(UpdateProgress::new(
         UpdateStage::Extracting,

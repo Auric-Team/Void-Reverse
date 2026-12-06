@@ -3,19 +3,37 @@
 use std::fs;
 use std::path::PathBuf;
 
-use void_reverse_installer::bundle::InstallRecord;
+use void_reverse_installer::bundle::{InstallRecord, validate_rel_path};
 use void_reverse_installer::crash_guard::{install_crash_handlers, show_message_box};
 use void_reverse_installer::win_ops;
 
 const MB_OK: u32 = 0x0000_0000;
 const MB_YESNO: u32 = 0x0000_0004;
+const MB_RETRYCANCEL: u32 = 0x0000_0005;
 const MB_ICONERROR: u32 = 0x0000_0010;
 const MB_ICONQUESTION: u32 = 0x0000_0020;
+const MB_ICONWARNING: u32 = 0x0000_0030;
 const MB_ICONINFORMATION: u32 = 0x0000_0040;
+const IDRETRY: i32 = 4;
 const IDYES: i32 = 6;
 
+fn remove_file_if_exists(path: &PathBuf) {
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+}
+
 fn main() {
-    let silent = std::env::args().any(|a| a.eq_ignore_ascii_case("--silent") || a == "/S");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let silent = args.iter().any(|a| {
+        a.eq_ignore_ascii_case("--silent")
+            || a.eq_ignore_ascii_case("/s")
+            || a.eq_ignore_ascii_case("-s")
+    });
+    let purge_data = args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("--purge-data") || a.eq_ignore_ascii_case("--purge"));
+
     if silent {
         win_ops::attach_parent_console();
     }
@@ -54,10 +72,15 @@ fn main() {
         .unwrap_or_else(|| exe_dir.clone());
 
     if !silent {
+        let data_note = if purge_data {
+            "\n\nUser configuration and logs in %LOCALAPPDATA%\\Void-Reverse will also be deleted."
+        } else {
+            ""
+        };
         let prompt = format!(
-            "Are you sure you want to completely remove Void-Reverse and its integrations?\n\n\
-             Installation directory:\n{}\n\n\
-             This will remove application binaries, shortcuts, file associations, Explorer context menu entries, PATH entry, and Apps & Features registration.",
+            "Remove Void-Reverse and its Windows integrations?\n\n\
+             Location:\n{}\n\n\
+             This removes application files, shortcuts, file associations, context menu entries, PATH entry, and Apps & Features registration.{data_note}",
             install_dir.display()
         );
         let choice = show_message_box(
@@ -66,6 +89,23 @@ fn main() {
             MB_YESNO | MB_ICONQUESTION,
         );
         if choice != IDYES {
+            return;
+        }
+    }
+
+    // Pre-flight running-process check BEFORE removing manifest, shortcuts, or registry keys
+    // so a locked binary never leaves an orphaned installation.
+    while let Err(lock_msg) = win_ops::probe_binary_unlocked(&install_dir) {
+        if silent {
+            eprintln!("[ERROR] {lock_msg}");
+            std::process::exit(1);
+        }
+        let choice = show_message_box(
+            "Void-Reverse Is Running",
+            &format!("{lock_msg}\n\nClose Void-Reverse and click Retry, or Cancel to abort uninstall."),
+            MB_RETRYCANCEL | MB_ICONWARNING,
+        );
+        if choice != IDRETRY {
             return;
         }
     }
@@ -88,34 +128,85 @@ fn main() {
         if rel.eq_ignore_ascii_case("uninstall.exe") {
             continue;
         }
-        let p = install_dir.join(&rel);
+        let clean_rel = match validate_rel_path(&rel) {
+            Ok(p) => p,
+            Err(e) => {
+                warnings.push(format!("Skipped unsafe manifest entry '{rel}': {e}"));
+                continue;
+            }
+        };
+        let p = install_dir.join(clean_rel);
         if p.exists()
             && let Err(e) = fs::remove_file(&p)
         {
             warnings.push(format!("Could not remove {}: {e}", p.display()));
         }
     }
+
+    // Abort registry cleanup if core binary is still present and locked.
+    if install_dir.join("void-reverse.exe").exists() {
+        let msg = format!(
+            "Uninstall aborted because {} could not be deleted. Close running instances and retry.",
+            install_dir.join("void-reverse.exe").display()
+        );
+        if silent {
+            eprintln!("[ERROR] {msg}");
+            std::process::exit(1);
+        } else {
+            show_message_box("Uninstall Aborted", &msg, MB_OK | MB_ICONERROR);
+            std::process::exit(1);
+        }
+    }
+
     if manifest_path.exists() {
         let _ = fs::remove_file(&manifest_path);
     }
 
-    // 2. Remove Desktop & Start Menu shortcuts.
+    // 2. Remove Desktop & Start Menu shortcuts (persisted exact path + KnownFolder + legacy fallback).
     let remove_desktop = record.as_ref().map_or(true, |r| r.create_desktop_shortcut);
-    if remove_desktop && let Some(desk) = win_ops::desktop_dir() {
-        let lnk = desk.join("Void-Reverse.lnk");
-        if lnk.exists() {
-            let _ = fs::remove_file(&lnk);
+    if remove_desktop {
+        if let Some(saved) = record
+            .as_ref()
+            .and_then(|r| r.desktop_shortcut_path.as_deref())
+            .filter(|s| !s.trim().is_empty())
+        {
+            remove_file_if_exists(&PathBuf::from(saved));
+        }
+        let known_desk = win_ops::desktop_dir();
+        if let Some(desk) = &known_desk {
+            remove_file_if_exists(&desk.join("Void-Reverse.lnk"));
+        }
+        if let Some(legacy) = win_ops::legacy_desktop_dir() {
+            let is_same = known_desk.as_ref().is_some_and(|k| {
+                win_ops::normalize_dir_key(&k.to_string_lossy())
+                    == win_ops::normalize_dir_key(&legacy.to_string_lossy())
+            });
+            if !is_same {
+                remove_file_if_exists(&legacy.join("Void-Reverse.lnk"));
+            }
         }
     }
 
     let remove_start = record.as_ref().map_or(true, |r| r.create_start_menu);
-    if remove_start && let Some(sm) = win_ops::start_menu_folder() {
-        if sm.exists() {
+    if remove_start {
+        if let Some(saved) = record
+            .as_ref()
+            .and_then(|r| r.start_menu_folder_path.as_deref())
+            .filter(|s| !s.trim().is_empty())
+        {
+            let p = PathBuf::from(saved);
+            if p.exists() {
+                let _ = fs::remove_dir_all(&p);
+            }
+        }
+        if let Some(sm) = win_ops::start_menu_folder()
+            && sm.exists()
+        {
             let _ = fs::remove_dir_all(&sm);
         }
     }
 
-    // 3. Remove registry integrations only if installed (or fallback full clean when manifest missing).
+    // 3. Remove registry integrations recorded at install time (or full clean if manifest missing).
     if record.as_ref().map_or(true, |r| r.associate_vrev) {
         win_ops::unregister_file_associations();
     }
@@ -127,6 +218,15 @@ fn main() {
     }
     if record.as_ref().map_or(true, |r| r.register_uninstall) {
         win_ops::unregister_uninstall_entry();
+    }
+
+    // Optional user-data purge (`--purge-data`)
+    if purge_data
+        && let Some(data_dir) = win_ops::local_app_data_dir()
+        && data_dir.exists()
+        && let Err(e) = fs::remove_dir_all(&data_dir)
+    {
+        warnings.push(format!("Could not remove {}: {e}", data_dir.display()));
     }
 
     win_ops::notify_shell_and_env();
@@ -145,20 +245,17 @@ fn main() {
     } else if warnings.is_empty() {
         show_message_box(
             "Uninstall Complete",
-            &format!(
-                "Void-Reverse has been successfully removed from:\n{}",
-                install_dir.display()
-            ),
+            &format!("Void-Reverse was removed from:\n{}", install_dir.display()),
             MB_OK | MB_ICONINFORMATION,
         );
     } else {
         show_message_box(
             "Uninstall Completed with Warnings",
             &format!(
-                "Void-Reverse was uninstalled, but some files could not be removed (close running instances if needed):\n\n{}",
+                "Void-Reverse was removed, but some items could not be deleted:\n\n{}",
                 warnings.join("\n")
             ),
-            MB_OK | MB_ICONERROR,
+            MB_OK | MB_ICONWARNING,
         );
     }
 }
